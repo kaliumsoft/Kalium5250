@@ -41,6 +41,9 @@ for range s.Updates() { // coalesced change notifications
 go run ./cmd/k5250 [-tls] [-model 0|1] [-device NAME] [-debug] host[:port]
 ```
 
+**Warning:** without `-tls`, everything you type, including your password, is sent
+unencrypted. Use `-tls` when the host offers it.
+
 The default port is 23, or 992 with `-tls`. `-debug` logs to stderr, including host
 records with screen contents; redirect it to a file.
 
@@ -53,7 +56,12 @@ records with screen contents; redirect it to a file.
 | Ctrl+X, Ctrl+K | Field Exit, Field Minus |
 | Ctrl+E, Ctrl+N | Erase EOF, New Line |
 | Ctrl+L, Ctrl+A, Ctrl+O, Ctrl+U | Clear, Attn, SysReq, Help |
+| Ctrl+D | Dup |
+| Ctrl+P, Ctrl+T, Ctrl+W | PA1, PA2, PA3 |
 | Ctrl+] | quit |
+
+The status line is below the screen. In a window with no spare line (such as 80x24) it is
+shown in the window title.
 
 ## License
 

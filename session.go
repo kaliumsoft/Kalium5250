@@ -221,9 +221,8 @@ func (s *Session) unlocked(f func(*screen)) error {
 func (s *Session) Type(text string) error {
 	autoEnter := false
 	err := s.do(func(sc *screen) error {
-		f := sc.fieldAt(sc.cursor)
 		err := sc.enterText(text)
-		autoEnter = err == nil && sc.autoEnter(f)
+		autoEnter = err == nil && sc.autoEnter
 		return err
 	})
 	if autoEnter {
@@ -307,7 +306,7 @@ func (s *Session) attention(aid byte, check bool) error {
 		return ErrLocked
 	}
 	if check && !sc.masked(aid) {
-		if err := sc.checkMandatory(); err != nil {
+		if err := sc.checkFields(); err != nil {
 			s.mu.Unlock()
 			s.changed()
 			return err

@@ -267,6 +267,7 @@ func (t *terminal) clearFields(cc1 byte) {
 		}
 		if f.input() && mode != 4 || mode == 3 || mode == 7 {
 			f.ffw &^= ffwMDT
+			f.unexited = false
 		}
 	}
 }

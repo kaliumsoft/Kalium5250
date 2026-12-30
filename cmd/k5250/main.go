@@ -25,7 +25,9 @@ const help = `keys: Enter  Tab/Shift+Tab  arrows  Home  Backspace  Del  Ins
   F1-F12, Shift+F1-F12 = F13-F24 (also Esc then 1..9 0 - =)
   PgUp/PgDn roll     Esc Reset        Ctrl+X Field Exit   Ctrl+K Field-
   Ctrl+L Clear       Ctrl+A Attn      Ctrl+O SysReq       Ctrl+U Help
-  Ctrl+E Erase EOF   Ctrl+N New line  Ctrl+] quit`
+  Ctrl+E Erase EOF   Ctrl+N New line  Ctrl+D Dup
+  Ctrl+P, Ctrl+T, Ctrl+W = PA1, PA2, PA3              Ctrl+] quit
+warning: without -tls, everything including your password is sent unencrypted`
 
 type action = func(*kalium5250.Session) error
 
@@ -33,6 +35,10 @@ var keys = map[string]action{}
 
 func pf(n int) action {
 	return func(s *kalium5250.Session) error { return s.PF(n) }
+}
+
+func pa(n int) action {
+	return func(s *kalium5250.Session) error { return s.PA(n) }
 }
 
 func init() {
@@ -47,7 +53,8 @@ func init() {
 		"\x1b[5~": (*S).PageUp, "\x1b[6~": (*S).PageDown,
 		"\x18": (*S).FieldExit, "\x0b": (*S).FieldMinus, "\x0c": (*S).Clear,
 		"\x01": (*S).Attn, "\x0f": (*S).SysReq, "\x15": (*S).Help,
-		"\x05": (*S).EraseEOF, "\x0e": (*S).Newline,
+		"\x05": (*S).EraseEOF, "\x0e": (*S).Newline, "\x04": (*S).Dup,
+		"\x10": pa(1), "\x14": pa(2), "\x17": pa(3),
 	} {
 		keys[seq] = a
 	}
@@ -84,19 +91,83 @@ func split(b string) (key, rest string) {
 	return b[:n], b[n:]
 }
 
-// feed performs the keys in b and reports whether to quit.
-func feed(s *kalium5250.Session, b string) bool {
+// escWait is how long to wait for the rest of a key. It is long enough to type
+// Esc and then a digit by hand.
+const escWait = 500 * time.Millisecond
+
+// partial reports whether b ends inside a key that more input may complete.
+func partial(b string) bool {
+	if i := strings.LastIndexByte(b, 0x1b); i >= 0 {
+		switch tail := b[i+1:]; {
+		case tail == "", tail == "[", tail == "O":
+			return true
+		case tail[0] == '[' && strings.IndexFunc(tail[1:], func(r rune) bool { return r >= '@' && r <= '~' }) < 0:
+			return true
+		}
+	}
+	for i := len(b) - 1; i >= 0 && i >= len(b)-utf8.UTFMax; i-- {
+		if utf8.RuneStart(b[i]) {
+			return !utf8.FullRuneInString(b[i:])
+		}
+	}
+	return false
+}
+
+// readKeys sends input in pieces that do not end inside a key, and closes the
+// channel when input ends.
+func readKeys(r io.Reader, wait time.Duration) <-chan string {
+	raw, out := make(chan string), make(chan string)
+	go func() {
+		defer close(raw)
+		buf := make([]byte, 4096)
+		for {
+			n, err := r.Read(buf)
+			if n > 0 {
+				raw <- string(buf[:n])
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	go func() {
+		defer close(out)
+		for b := range raw {
+		more:
+			for partial(b) {
+				select {
+				case next, ok := <-raw:
+					if !ok {
+						break more
+					}
+					b += next
+				case <-time.After(wait):
+					break more
+				}
+			}
+			out <- b
+		}
+	}()
+	return out
+}
+
+// feed performs the keys in b, calls refused for each key that did nothing, and
+// reports whether to quit.
+func feed(s *kalium5250.Session, b string, refused func()) bool {
 	for b != "" {
 		var k string
 		k, b = split(b)
 		if k == quitKey {
 			return true
 		}
-		// Refused keys show in the status line, so errors are not reported here.
+		var err error
 		if a := keys[k]; a != nil {
-			_ = a(s)
+			err = a(s)
 		} else if r, _ := utf8.DecodeRuneInString(k); r >= ' ' && r != utf8.RuneError {
-			_ = s.Type(k)
+			err = s.Type(k)
+		}
+		if err != nil {
+			refused()
 		}
 	}
 	return false
@@ -104,13 +175,25 @@ func feed(s *kalium5250.Session, b string) bool {
 
 var colors = [...]string{"32", "97", "31", "94", "35", "36", "33"}
 
-func draw(out io.Writer, sc kalium5250.Screen) {
+// draw paints sc in a window of rows by cols. The status goes below the screen,
+// or into the window title when there is no spare line.
+func draw(out io.Writer, sc kalium5250.Screen, rows, cols int) {
+	height, width := min(rows, sc.Rows), min(cols, sc.Cols)
 	var b strings.Builder
 	b.WriteString("\x1b[?25l\x1b[H")
 	last := ""
 	for i, c := range sc.Cells {
-		if i > 0 && i%sc.Cols == 0 {
-			b.WriteString("\x1b[0m\x1b[K\r\n")
+		row, col := i/sc.Cols, i%sc.Cols
+		if row >= height || col >= width {
+			continue
+		}
+		if i > 0 && col == 0 {
+			// Erasing after the last column would erase that column too.
+			b.WriteString("\x1b[0m")
+			if width < cols {
+				b.WriteString("\x1b[K")
+			}
+			b.WriteString("\r\n")
 			last = ""
 		}
 		style := "0;" + colors[c.Color]
@@ -141,8 +224,20 @@ func draw(out io.Writer, sc kalium5250.Screen) {
 		status += "  MSG"
 	}
 	status += "   Ctrl+] quits"
-	fmt.Fprintf(&b, "\x1b[0m\x1b[K\r\n\x1b[7m%-*s\x1b[0m\x1b[J", sc.Cols, status)
-	fmt.Fprintf(&b, "\x1b[%d;%dH\x1b[?25h", sc.Cursor/sc.Cols+1, sc.Cursor%sc.Cols+1)
+	b.WriteString("\x1b[0m")
+	if rows > sc.Rows {
+		if width < cols {
+			b.WriteString("\x1b[K")
+		}
+		fmt.Fprintf(&b, "\r\n\x1b[7m%-*.*s\x1b[0m", width, width, status)
+		if width < cols {
+			b.WriteString("\x1b[J")
+		}
+	} else {
+		fmt.Fprintf(&b, "\x1b]0;k5250 %s\x07", strings.TrimSpace(status))
+	}
+	row, col := sc.Cursor/sc.Cols, sc.Cursor%sc.Cols
+	fmt.Fprintf(&b, "\x1b[%d;%dH\x1b[?25h", min(row, height-1)+1, min(col, width-1)+1)
 	io.WriteString(out, b.String())
 }
 
@@ -197,15 +292,14 @@ func run() error {
 		term.Restore(in, state)
 	}()
 
+	bell := func() { os.Stdout.WriteString("\a") }
 	go func() {
-		buf := make([]byte, 4096)
-		for {
-			n, err := os.Stdin.Read(buf)
-			if err != nil || feed(s, string(buf[:n])) {
-				s.Close()
-				return
+		for b := range readKeys(os.Stdin, escWait) {
+			if feed(s, b, bell) {
+				break
 			}
 		}
+		s.Close()
 	}()
 
 	var alarms uint64
@@ -213,10 +307,14 @@ func run() error {
 		select {
 		case <-s.Updates():
 			sc := s.Snapshot()
-			draw(os.Stdout, sc)
+			cols, rows, err := term.GetSize(int(os.Stdout.Fd()))
+			if err != nil || rows < 1 || cols < 1 {
+				cols, rows = sc.Cols, sc.Rows+1
+			}
+			draw(os.Stdout, sc, rows, cols)
 			if sc.Alarms != alarms {
 				alarms = sc.Alarms
-				os.Stdout.WriteString("\a")
+				bell()
 			}
 		case <-s.Done():
 			if err := s.Err(); !errors.Is(err, kalium5250.ErrClosed) {

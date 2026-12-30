@@ -1,6 +1,7 @@
 package kalium5250
 
 import (
+	"bytes"
 	"slices"
 	"unicode"
 )
@@ -48,7 +49,9 @@ func allowed(ffw uint16, r rune) bool {
 	return true
 }
 
+// enterText stops early, with autoEnter set, when it fills an auto-enter field.
 func (s *screen) enterText(text string) error {
+	s.autoEnter = false
 	for _, r := range text {
 		f, err := s.editable()
 		if err != nil {
@@ -68,23 +71,34 @@ func (s *screen) enterText(text string) error {
 		if err := s.put(f, b); err != nil {
 			return err
 		}
+		if s.autoEnter {
+			break
+		}
 	}
 	return nil
 }
 
 // put stores one byte at the cursor and advances.
 func (s *screen) put(f *field, b byte) error {
+	end := f.typingEnd()
+	if s.cursor >= end {
+		s.lock = LockProtected
+		return ErrProtected
+	}
 	if s.insert {
-		last := s.buf[f.end()-1]
+		last := s.buf[end-1]
 		if last != 0 && last != 0x40 {
 			s.lock = LockOverflow
 			return ErrOverflow
 		}
-		copy(s.buf[s.cursor+1:f.end()], s.buf[s.cursor:])
+		copy(s.buf[s.cursor+1:end], s.buf[s.cursor:])
 	}
 	s.buf[s.cursor] = b
 	f.ffw |= ffwMDT
-	if s.cursor+1 < f.end() {
+	s.autoEnter = f.ffw&ffwAutoEnter != 0 && s.cursor+1 >= end
+	// A field filled to its last position needs no adjusting.
+	f.unexited = f.needsExit() && s.cursor+1 < end
+	if s.cursor+1 < end {
 		s.cursor++
 	} else {
 		s.tab()
@@ -92,19 +106,17 @@ func (s *screen) put(f *field, b byte) error {
 	return nil
 }
 
-// autoEnter reports whether typing just filled an auto-enter field.
-func (s *screen) autoEnter(before *field) bool {
-	return before != nil && before.ffw&ffwAutoEnter != 0 && s.fieldAt(s.cursor) != before
-}
-
 func (s *screen) delete() error {
 	f, err := s.editable()
 	if err != nil {
 		return err
 	}
-	copy(s.buf[s.cursor:f.end()], s.buf[s.cursor+1:f.end()])
-	s.buf[f.end()-1] = 0
+	if end := f.typingEnd(); s.cursor < end {
+		copy(s.buf[s.cursor:end], s.buf[s.cursor+1:end])
+		s.buf[end-1] = 0
+	}
 	f.ffw |= ffwMDT
+	f.unexited = f.needsExit()
 	return nil
 }
 
@@ -127,6 +139,7 @@ func (s *screen) eraseEOF() error {
 	}
 	clear(s.buf[s.cursor:f.end()])
 	f.ffw |= ffwMDT
+	f.unexited = f.needsExit()
 	return nil
 }
 
@@ -137,7 +150,7 @@ func (s *screen) fieldExit(minus bool) error {
 	if err != nil {
 		return err
 	}
-	signed := f.ffw&ffwShift == shiftSignedNumeric
+	signed := f.signed()
 	if minus && !signed && f.ffw&ffwShift != shiftNumericOnly {
 		s.lock = LockNumeric
 		return ErrNumeric
@@ -149,22 +162,34 @@ func (s *screen) fieldExit(minus bool) error {
 		sign = 1
 		n = min(n, len(data)-1)
 	}
+	// A numeric-only field carries its minus in the zone of the last digit.
+	zoned := minus && !signed
+	if zoned && (n == 0 || data[n-1] < 0xf0 || data[n-1] > 0xf9) {
+		s.lock = LockNumeric
+		return ErrNumeric
+	}
 	clear(data[n:])
 	adjust := f.ffw & ffwAdjust
+	last := n - 1 // position of the last character once adjusted
 	if signed || adjust == adjustZero || adjust == adjustBlank {
 		fill := byte(0x40)
 		if adjust == adjustZero {
 			fill = 0xf0
 		}
 		width := len(data) - sign
+		last = width - 1
 		copy(data[width-n:width], data[:n])
 		for i := range width - n {
 			data[i] = fill
 		}
 	}
-	if minus {
+	switch {
+	case zoned:
+		data[last] = data[last]&0x0f | 0xd0
+	case minus:
 		data[len(data)-1] = 0x60
 	}
+	f.unexited = false
 	f.ffw |= ffwMDT
 	s.tab()
 	return nil
@@ -184,6 +209,7 @@ func (s *screen) dup() error {
 		s.buf[p] = 0x1c
 	}
 	f.ffw |= ffwMDT
+	f.unexited = false
 	s.tab()
 	return nil
 }
@@ -192,6 +218,7 @@ func (s *screen) eraseInput() {
 	for _, f := range s.inputFields() {
 		clear(s.buf[f.start:f.end()])
 		f.ffw &^= ffwMDT
+		f.unexited = false
 	}
 	s.home()
 }
@@ -255,9 +282,16 @@ func (s *screen) reset() {
 	s.lock, s.insert = Unlocked, false
 }
 
-// checkMandatory rejects Enter while a mandatory field is unsatisfied.
-func (s *screen) checkMandatory() error {
+// checkFields rejects Enter while a field is unfinished.
+func (s *screen) checkFields() error {
 	for _, f := range s.inputFields() {
+		if f.unexited {
+			// Just after the content, so that Field Exit keeps it.
+			data := s.buf[f.start:f.typingEnd()]
+			n := len(bytes.TrimRight(data, "\x00"))
+			s.cursor, s.lock = f.start+min(n, f.length-1), LockFieldExit
+			return ErrFieldExit
+		}
 		missing := f.ffw&ffwMandatoryEnter != 0 && !f.modified()
 		if f.ffw&ffwAdjust == adjustMandatory && f.modified() {
 			missing = slices.Contains(s.buf[f.start:f.end()], 0)

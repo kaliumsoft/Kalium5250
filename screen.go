@@ -44,10 +44,11 @@ const (
 	LockNumeric        // non-numeric input into a numeric field
 	LockOverflow       // no room to insert
 	LockMandatory      // a mandatory field is empty or not filled
+	LockFieldExit      // a right-adjusted field was left without Field Exit
 )
 
 func (l Lock) String() string {
-	return [...]string{"ready", "wait", "host error", "protected", "numeric only", "no room", "mandatory field"}[l]
+	return [...]string{"ready", "wait", "host error", "protected", "numeric only", "no room", "mandatory field", "field exit needed"}[l]
 }
 
 // Screen is a snapshot of the display.
@@ -109,11 +110,27 @@ const (
 type field struct {
 	start, length int
 	ffw           uint16
+	unexited      bool // edited, and still waiting for Field Exit to adjust it
 }
 
 func (f *field) end() int       { return f.start + f.length } // exclusive
 func (f *field) input() bool    { return f.ffw&ffwBypass == 0 }
 func (f *field) modified() bool { return f.ffw&ffwMDT != 0 }
+func (f *field) signed() bool   { return f.ffw&ffwShift == shiftSignedNumeric }
+
+// typingEnd is end without the sign position, which only Field Minus writes.
+func (f *field) typingEnd() int {
+	if f.signed() {
+		return f.end() - 1
+	}
+	return f.end()
+}
+
+// needsExit reports whether Field Exit is what aligns the field's content.
+func (f *field) needsExit() bool {
+	a := f.ffw & ffwAdjust
+	return f.signed() || a == adjustZero || a == adjustBlank
+}
 
 type screen struct {
 	cp         *charmap.Charmap
@@ -123,6 +140,7 @@ type screen struct {
 	cursor     int
 	lock       Lock
 	insert     bool
+	autoEnter  bool // typing filled an auto-enter field
 	message    bool
 	alarms     uint64
 

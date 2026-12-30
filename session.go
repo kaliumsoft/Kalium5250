@@ -37,6 +37,8 @@ type Config struct {
 	CodePage *charmap.Charmap
 	// Conn is an already-open connection to use. Dial takes ownership of it.
 	Conn net.Conn
+	// Debug enables verbose Telnet negotiation logging to stderr.
+	Debug bool
 }
 
 // Session is a connected 5250 terminal. All methods are safe for concurrent use.
@@ -69,6 +71,7 @@ type Session struct {
 
 	// Negotiation state, owned by the reader goroutine.
 	us, them           [256]bool
+	debug              bool
 	requestedLU        string
 	luNames            []string
 	luIndex            int
@@ -145,6 +148,7 @@ func Dial(ctx context.Context, cfg Config) (*Session, error) {
 		model:         cfg.Model,
 		disableTN5250E: cfg.DisableTN5250E, terminalType: cfg.TerminalType,
 		tlsConfig:     tc, tlsContext: ctx, startTLS: cfg.StartTLS, secure: tc != nil && !cfg.StartTLS,
+		debug:         cfg.Debug,
 		screen:        newScreen(cfg.CodePage),
 		updates:       make(chan struct{}, 1),
 		ready:         make(chan struct{}),
@@ -152,6 +156,14 @@ func Dial(ctx context.Context, cfg Config) (*Session, error) {
 		requestedLU:   cfg.LUName,
 		luNames:       []string{cfg.LUName},
 	}
+
+	// Kickstart negotiation with servers that wait for the client to offer
+	// BINARY and EOR first.
+	if err := s.initiateNegotiation(); err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("kalium5250: failed to initiate negotiation: %w", err)
+	}
+
 	go s.run()
 	select {
 	case <-s.ready:

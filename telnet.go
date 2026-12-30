@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"slices"
 	"time"
 )
@@ -42,29 +44,64 @@ type queuedKey struct {
 }
 
 // in5250 reports whether negotiation is complete and records are 5250 traffic.
+// For classic TN5250 we require TERMINAL-TYPE agreed plus BINARY and EOR in at
+// least one direction each — some servers never negotiate symmetrically.
 func (s *Session) in5250() bool {
 	if s.us[optTN5250E] {
 		return s.functionsDone
 	}
-	return s.sentTType && s.us[optBinary] && s.them[optBinary] && s.us[optEOR] && s.them[optEOR]
+	return s.sentTType &&
+		(s.us[optBinary] || s.them[optBinary]) &&
+		(s.us[optEOR] || s.them[optEOR])
 }
 
 // read is the reader goroutine.
 func (s *Session) read() error {
 	var rec []byte
+	lastProcess := time.Now()
+	processIdle := func() error {
+		if len(rec) == 0 {
+			return nil
+		}
+		// We have buffered data but no EOR terminator. Some 5250 hosts stream
+		// data without EOR; process what we have after an idle gap.
+		err := s.record(rec)
+		rec = rec[:0]
+		lastProcess = time.Now()
+		return err
+	}
 	data := func(b byte) error {
 		if !s.in5250() {
+			// Pre-negotiation NVT text: ignore in the core library.
 			return nil
 		}
 		if len(rec) >= maxRecord {
 			return errTooLong
 		}
 		rec = append(rec, b)
+		lastProcess = time.Now()
 		return nil
 	}
 	for {
+		// If data has been buffered for more than 200 ms without an EOR,
+		// process it anyway. Some hosts stream 5250 data without EOR.
+		if len(rec) > 0 && time.Since(lastProcess) > 200*time.Millisecond {
+			if err := processIdle(); err != nil {
+				return err
+			}
+		}
+		// Set a read deadline so we can wake up and flush idle buffered data.
+		if err := s.conn.SetReadDeadline(time.Now().Add(250 * time.Millisecond)); err != nil {
+			return err
+		}
 		b, err := s.br.ReadByte()
 		if err != nil {
+			if err == io.EOF {
+				return processIdle()
+			}
+			if netErr, ok := err.(interface{ Timeout() bool }); ok && netErr.Timeout() {
+				continue // deadline expired, loop to flush idle data
+			}
 			return err
 		}
 		if b != tnIAC {
@@ -72,6 +109,12 @@ func (s *Session) read() error {
 				return err
 			}
 			continue
+		}
+		// Flush any buffered data before handling a Telnet command.
+		if len(rec) > 0 {
+			if err := processIdle(); err != nil {
+				return err
+			}
 		}
 		cmd, err := s.br.ReadByte()
 		if err != nil {
@@ -85,6 +128,7 @@ func (s *Session) read() error {
 				err = s.record(rec)
 			}
 			rec = rec[:0]
+			lastProcess = time.Now()
 		case tnSB:
 			var sub []byte
 			if sub, err = s.subnegotiation(); err == nil {
@@ -129,6 +173,9 @@ func (s *Session) subnegotiation() ([]byte, error) {
 
 // option answers only state changes, so negotiation cannot loop.
 func (s *Session) option(cmd, opt byte) error {
+	if s.debug {
+		log.Printf("[kalium5250] option cmd=%d opt=%d", cmd, opt)
+	}
 	switch cmd {
 	case tnDO:
 		switch opt {
@@ -184,6 +231,9 @@ func (s *Session) option(cmd, opt byte) error {
 
 func (s *Session) setUs(opt byte, on bool) {
 	s.us[opt] = on
+	if s.debug {
+		log.Printf("[kalium5250] setUs opt=%d on=%v tn5250e=%v", opt, on, s.tn5250e)
+	}
 	if opt == optTN5250E {
 		s.mu.Lock()
 		s.tn5250e = on
@@ -206,12 +256,18 @@ func (s *Session) sendSub(parts ...[]byte) error {
 }
 
 func (s *Session) sub(b []byte) error {
+	if s.debug {
+		log.Printf("[kalium5250] sub opt=%d len=%d", b[0], len(b))
+	}
 	if len(b) >= 2 && b[0] == optTType && b[1] == ttypeSEND && s.us[optTType] {
 		name := s.deviceType(false)
 		if s.requestedLU != "" {
 			name += "@" + s.requestedLU
 		}
 		s.sentTType = true
+		if s.debug {
+			log.Printf("[kalium5250] sending terminal type IS %q", name)
+		}
 		return s.sendSub([]byte{optTType, ttypeIS}, []byte(name))
 	}
 	if len(b) < 3 || b[0] != optTN5250E || !s.us[optTN5250E] {
@@ -220,6 +276,9 @@ func (s *Session) sub(b []byte) error {
 	switch {
 	case b[1] == 1 && b[2] == 2: // Send Device Type
 		s.functionsDone = false
+		if s.debug {
+			log.Printf("[kalium5250] host requests device type")
+		}
 		return s.requestDevice()
 	case b[1] == 2 && b[2] == 4: // Device Type IS
 		if _, lu, ok := bytes.Cut(b[3:], []byte{1}); ok {
@@ -258,6 +317,9 @@ func (s *Session) sub(b []byte) error {
 		}
 		s.mu.Unlock()
 		s.functionsDone = true
+		if s.debug {
+			log.Printf("[kalium5250] functions agreed, functionsDone=%v", s.functionsDone)
+		}
 	}
 	return nil
 }
@@ -275,6 +337,9 @@ func printable(b []byte) string {
 
 // record handles one EOR-terminated record from the host.
 func (s *Session) record(rec []byte) error {
+	if s.debug {
+		log.Printf("[kalium5250] record len=%d firstByte=%#x", len(rec), rec[0])
+	}
 	var dataType byte
 	var seq uint16
 	if s.us[optTN5250E] {
@@ -421,5 +486,19 @@ func (s *Session) responseTime() {
 
 // drainKeys sends any queued keys to the host.
 func (s *Session) drainKeys() error {
+	return nil
+}
+
+// initiateNegotiation sends client-initiated Telnet options to kickstart
+// negotiation with servers that wait for the client to speak first.
+func (s *Session) initiateNegotiation() error {
+	// Tell the server we will handle BINARY and EOR, which are required for
+	// 5250 transparent mode. Some servers wait for the client to offer these.
+	if err := s.raw(tnIAC, tnWILL, optBinary); err != nil {
+		return err
+	}
+	if err := s.raw(tnIAC, tnWILL, optEOR); err != nil {
+		return err
+	}
 	return nil
 }

@@ -1,8 +1,9 @@
 // Example k5250 client: connect to a TN5250 host and interact with the screen.
 //
-//	go run ./cmd/k5250 [-model 0|1] [-lu NAME] host:port
+//	go run ./cmd/k5250 [-model 0|1] [-lu NAME] [-debug] host:port
 //
-// Ctrl+] quits.
+// Type text and press Enter to send. Use Alt+a to send Attn (interrupt).
+// Ctrl+D (EOF on stdin) quits.
 package main
 
 import (
@@ -20,9 +21,10 @@ import (
 func main() {
 	model := flag.Int("model", 0, "5250 model: 0 (24x80) or 1 (27x132)")
 	lu := flag.String("lu", "", "logical unit name")
+	debug := flag.Bool("debug", false, "verbose Telnet negotiation logging")
 	flag.Parse()
 	if flag.NArg() != 1 {
-		fmt.Fprintf(os.Stderr, "usage: k5250 [-model 0|1] [-lu NAME] host:port\n")
+		fmt.Fprintf(os.Stderr, "usage: k5250 [-model 0|1] [-lu NAME] [-debug] host:port\n")
 		os.Exit(2)
 	}
 	address := flag.Arg(0)
@@ -34,6 +36,7 @@ func main() {
 		Address: address,
 		Model:   *model,
 		LUName:  *lu,
+		Debug:   *debug,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "dial: %v\n", err)
@@ -64,8 +67,8 @@ func main() {
 			sc := s.Snapshot()
 			fmt.Print("\033[2J\033[H") // clear screen, move to home
 			fmt.Print(sc.Text())
-			fmt.Printf("\n--- Lock=%v Insert=%v Cursor=(%d,%d) ---\n",
-				sc.Lock, sc.Insert, sc.Cursor/sc.Cols, sc.Cursor%sc.Cols)
+			fmt.Printf("\n--- Lock=%v Insert=%v Cursor=(%d,%d) TN5250E=%v ---\n",
+				sc.Lock, sc.Insert, sc.Cursor/sc.Cols, sc.Cursor%sc.Cols, s.TN5250E())
 			if err := s.Err(); err != nil {
 				fmt.Fprintf(os.Stderr, "session error: %v\n", err)
 				return

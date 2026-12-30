@@ -16,7 +16,7 @@ const (
 	tnSE, tnBRK, tnIP, tnAO, tnSB = 240, 243, 244, 245, 250
 	tnWILL, tnWONT, tnDO, tnDONT, tnIAC = 251, 252, 253, 254, 255
 	tnEOR = 239
-	optBinary, optEcho, optSGA, optTType, optEOR, optTN5250E = 0, 1, 3, 24, 25, 42
+	optBinary, optEcho, optSGA, optTType, optEOR, optTN5250E, optNewEnviron = 0, 1, 3, 24, 25, 42, 39
 	ttypeIS, ttypeSEND = 0, 1
 )
 
@@ -110,20 +110,16 @@ func (s *Session) read() error {
 			}
 			continue
 		}
-		// Flush any buffered data before handling a Telnet command.
-		if len(rec) > 0 {
-			if err := processIdle(); err != nil {
-				return err
-			}
-		}
 		cmd, err := s.br.ReadByte()
 		if err != nil {
 			return err
 		}
 		switch cmd {
 		case tnIAC:
+			// Escaped IAC: literal 0xff data byte.
 			err = data(tnIAC)
 		case tnEOR:
+			// End of record: process accumulated data.
 			if s.in5250() {
 				err = s.record(rec)
 			}
@@ -194,6 +190,15 @@ func (s *Session) option(cmd, opt byte) error {
 			}
 			s.setUs(opt, true)
 			return s.raw(tnIAC, tnWILL, opt)
+		case optNewEnviron:
+			// RFC 2877 §3: accept NEW-ENVIRON so the server can configure
+			// the 5250 virtual device (device name, code page, etc.) before
+			// EOR completes transparent-mode negotiation.
+			if s.us[opt] {
+				return nil
+			}
+			s.setUs(opt, true)
+			return s.raw(tnIAC, tnWILL, opt)
 		}
 		return s.raw(tnIAC, tnWONT, opt)
 	case tnDONT:
@@ -258,6 +263,30 @@ func (s *Session) sendSub(parts ...[]byte) error {
 func (s *Session) sub(b []byte) error {
 	if s.debug {
 		log.Printf("[kalium5250] sub opt=%d len=%d", b[0], len(b))
+	}
+	// RFC 2877 §3: NEW-ENVIRON sub-negotiation. Server sends SEND VAR to ask
+	// for environment values; we respond with IS containing USER and DEVNAME.
+	if len(b) >= 2 && b[0] == optNewEnviron && b[1] == envSEND && s.us[optNewEnviron] {
+		var parts [][]byte
+		parts = append(parts, []byte{optNewEnviron, envIS})
+		// VAR "USER" ESC <user>
+		if s.requestedLU != "" {
+			parts = append(parts, []byte{envVAR})
+			parts = append(parts, []byte("USER"))
+			parts = append(parts, []byte{envESC})
+			parts = append(parts, []byte(s.requestedLU))
+		}
+		// USERVAR "DEVNAME" ESC <devname>
+		if s.requestedLU != "" {
+			parts = append(parts, []byte{envUSERVAR})
+			parts = append(parts, []byte("DEVNAME"))
+			parts = append(parts, []byte{envESC})
+			parts = append(parts, []byte(s.requestedLU))
+		}
+		if s.debug {
+			log.Printf("[kalium5250] sending NEW-ENVIRON IS with %d vars", len(parts)-1)
+		}
+		return s.sendSub(parts...)
 	}
 	if len(b) >= 2 && b[0] == optTType && b[1] == ttypeSEND && s.us[optTType] {
 		name := s.deviceType(false)
@@ -337,6 +366,9 @@ func printable(b []byte) string {
 
 // record handles one EOR-terminated record from the host.
 func (s *Session) record(rec []byte) error {
+	if len(rec) == 0 {
+		return nil
+	}
 	if s.debug {
 		log.Printf("[kalium5250] record len=%d firstByte=%#x", len(rec), rec[0])
 	}
@@ -502,3 +534,18 @@ func (s *Session) initiateNegotiation() error {
 	}
 	return nil
 }
+
+// NEW-ENVIRON subnegotiation commands (RFC 1572).
+const (
+	envIS, envSEND = 0, 1
+)
+
+// NEW-ENVIRON sub-option types (RFC 1572).
+const (
+	envVAR, envUSERVAR = 0, 1
+)
+
+// NEW-ENVIRON value indicators.
+const (
+	envValue, envESC = 0, 1
+)

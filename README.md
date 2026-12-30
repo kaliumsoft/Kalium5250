@@ -1,6 +1,6 @@
 # Kalium5250
 
-A TN5250 / TN5250E client library in Go, for 5250 midframe sessions (AS/400, iSeries).
+A TN5250 / TN5250E client library in Go, for 5250 midrange sessions (AS/400, iSeries).
 
 **Status: early.** Core library only: connect, negotiate TN5250E, render 5250 screens,
 and send keyboard input. Partitions, IND$FILE transfers, printer sessions and NVT are
@@ -37,10 +37,11 @@ for range s.Updates() { // coalesced change notifications
 ## Example client
 
 ```
-go run ./cmd/k5250 [-model 0|1] [-lu NAME] host:port
+go run ./cmd/k5250 [-model 0|1] [-lu NAME] [-debug] host:port
 ```
 
 Type text and press Enter to send. The screen is redrawn on each update.
+`-debug` shows Telnet negotiation on stderr.
 
 ## License
 

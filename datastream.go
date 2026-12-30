@@ -37,28 +37,48 @@ var pfAIDs = [24]byte{0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0x7a
 var errData = errors.New("kalium5250: invalid 5250 data stream")
 
 // apply executes one host record and returns the inbound data it asks for, if any.
-// Unknown commands are skipped gracefully so an unrecognized record doesn't
-// discard the whole session.
+// Some servers concatenate multiple 5250 commands in one EOR-terminated record,
+// so we scan for known command bytes and process each one separately.
+// Unknown command bytes are still processed as WTD so their WCC/orders are applied.
 func (s *screen) apply(rec []byte) (reply []byte, err error) {
 	if len(rec) == 0 {
 		return nil, nil
 	}
-	data := rec[1:]
-	switch rec[0] {
-	case cmdWTD:
-		return nil, s.write(data)
-	case cmdClear:
-		s.eraseAll()
-		return nil, s.write(data)
-	case cmdRIF:
-		return s.readInputFields(), nil
-	case cmdRestore:
-		s.eraseAll()
-		return nil, nil
-	default:
-		// Unknown 5250 command: skip it rather than failing the session.
-		return nil, nil
+	isCmd := func(b byte) bool {
+		return b == cmdWTD || b == cmdClear || b == cmdRIF || b == cmdRestore
 	}
+	i := 0
+	for i < len(rec) {
+		cmd := rec[i]
+		// Find the end of this command's data (next known command byte or end of record).
+		end := i + 1
+		for end < len(rec) && !isCmd(rec[end]) {
+			end++
+		}
+		data := rec[i+1 : end]
+		switch cmd {
+		case cmdWTD:
+			if err := s.write(data); err != nil {
+				return nil, err
+			}
+		case cmdClear:
+			s.eraseAll()
+			if err := s.write(data); err != nil {
+				return nil, err
+			}
+		case cmdRIF:
+			return s.readInputFields(), nil
+		case cmdRestore:
+			s.eraseAll()
+		default:
+			// Unknown command byte: still process WCC and orders that follow.
+			if err := s.write(data); err != nil {
+				return nil, err
+			}
+		}
+		i = end
+	}
+	return nil, nil
 }
 
 // write executes the WCC and orders of a Write to Display command.

@@ -1,212 +1,239 @@
 package kalium5250
 
 import (
-	"errors"
-	"time"
-	"unicode/utf8"
+	"slices"
+	"unicode"
 )
 
-// key runs a screen action that may produce inbound reply data, sends it to
-// the host, and waits for the keyboard restore.
-func (s *Session) key(fn func(*screen) ([]byte, error), nbytes int) error {
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return ErrClosed
+// Attention identifier (AID) bytes.
+const (
+	aidEnter    = 0xf1
+	aidHelp     = 0xf3
+	aidPageUp   = 0xf4
+	aidPageDown = 0xf5
+	aidPrint    = 0xf6
+	aidClear    = 0xbd
+)
+
+var pfAIDs = [24]byte{0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c,
+	0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xbb, 0xbc}
+
+var paAIDs = [3]byte{0x6c, 0x6e, 0x6b}
+
+// editable returns the field under the cursor, locking the keyboard with an
+// operator error if there is none.
+func (s *screen) editable() (*field, error) {
+	if s.lock != Unlocked {
+		return nil, ErrLocked
 	}
-	if s.screen.lock != Unlocked {
-		s.mu.Unlock()
-		return ErrLocked
+	f := s.fieldAt(s.cursor)
+	if f == nil || !f.input() {
+		s.lock = LockProtected
+		return nil, ErrProtected
 	}
-	s.sentAt = time.Now()
-	reply, err := fn(s.screen)
-	if err != nil {
-		s.mu.Unlock()
-		return err
+	return f, nil
+}
+
+func allowed(ffw uint16, r rune) bool {
+	switch ffw & ffwShift {
+	case shiftAlphaOnly:
+		return unicode.IsLetter(r) || r == ' ' || r == ',' || r == '.' || r == '-'
+	case shiftNumericOnly:
+		return r >= '0' && r <= '9' || r == ' ' || r == ',' || r == '.' || r == '-' || r == '+'
+	case shiftDigitsOnly, shiftSignedNumeric:
+		return r >= '0' && r <= '9'
+	case shiftIO:
+		return false
 	}
-	s.mu.Unlock()
-	if reply != nil {
-		if err := s.sendData([]byte{0, 0, 0}, reply); err != nil {
+	return true
+}
+
+func (s *screen) enterText(text string) error {
+	for _, r := range text {
+		f, err := s.editable()
+		if err != nil {
+			return err
+		}
+		if !allowed(f.ffw, r) {
+			s.lock = LockNumeric
+			return ErrNumeric
+		}
+		if f.ffw&ffwMonocase != 0 {
+			r = unicode.ToUpper(r)
+		}
+		b, ok := s.cp.EncodeRune(r)
+		if !ok || b < 0x40 {
+			return ErrUnmappable
+		}
+		if err := s.put(f, b); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// editable reports whether the position under the cursor accepts input,
-// locking the keyboard with an operator error if not.
-func (s *screen) editable() error {
-	if s.lock != Unlocked {
-		return ErrLocked
+// put stores one byte at the cursor and advances.
+func (s *screen) put(f *field, b byte) error {
+	if s.insert {
+		last := s.buf[f.end()-1]
+		if last != 0 && last != 0x40 {
+			s.lock = LockOverflow
+			return ErrOverflow
+		}
+		copy(s.buf[s.cursor+1:f.end()], s.buf[s.cursor:])
 	}
-	if s.protected(s.cursor) {
+	s.buf[s.cursor] = b
+	f.ffw |= ffwMDT
+	if s.cursor+1 < f.end() {
+		s.cursor++
+	} else {
+		s.tab()
+	}
+	return nil
+}
+
+// autoEnter reports whether typing just filled an auto-enter field.
+func (s *screen) autoEnter(before *field) bool {
+	return before != nil && before.ffw&ffwAutoEnter != 0 && s.fieldAt(s.cursor) != before
+}
+
+func (s *screen) delete() error {
+	f, err := s.editable()
+	if err != nil {
+		return err
+	}
+	copy(s.buf[s.cursor:f.end()], s.buf[s.cursor+1:f.end()])
+	s.buf[f.end()-1] = 0
+	f.ffw |= ffwMDT
+	return nil
+}
+
+func (s *screen) backspace() error {
+	f, err := s.editable()
+	if err != nil {
+		return err
+	}
+	if s.cursor == f.start {
+		return nil
+	}
+	s.cursor--
+	return s.delete()
+}
+
+func (s *screen) eraseEOF() error {
+	f, err := s.editable()
+	if err != nil {
+		return err
+	}
+	clear(s.buf[s.cursor:f.end()])
+	f.ffw |= ffwMDT
+	return nil
+}
+
+// fieldExit erases from the cursor, right-adjusts as the field asks, sets the
+// sign of a signed field and moves to the next field.
+func (s *screen) fieldExit(minus bool) error {
+	f, err := s.editable()
+	if err != nil {
+		return err
+	}
+	signed := f.ffw&ffwShift == shiftSignedNumeric
+	if minus && !signed && f.ffw&ffwShift != shiftNumericOnly {
+		s.lock = LockNumeric
+		return ErrNumeric
+	}
+	n := s.cursor - f.start // characters entered
+	data := s.buf[f.start:f.end()]
+	sign := 0
+	if signed {
+		sign = 1
+		n = min(n, len(data)-1)
+	}
+	clear(data[n:])
+	adjust := f.ffw & ffwAdjust
+	if signed || adjust == adjustZero || adjust == adjustBlank {
+		fill := byte(0x40)
+		if adjust == adjustZero {
+			fill = 0xf0
+		}
+		width := len(data) - sign
+		copy(data[width-n:width], data[:n])
+		for i := range width - n {
+			data[i] = fill
+		}
+	}
+	if minus {
+		data[len(data)-1] = 0x60
+	}
+	f.ffw |= ffwMDT
+	s.tab()
+	return nil
+}
+
+// dup fills the rest of the field with the Dup marker.
+func (s *screen) dup() error {
+	f, err := s.editable()
+	if err != nil {
+		return err
+	}
+	if f.ffw&ffwDup == 0 {
 		s.lock = LockProtected
 		return ErrProtected
 	}
+	for p := s.cursor; p < f.end(); p++ {
+		s.buf[p] = 0x1c
+	}
+	f.ffw |= ffwMDT
+	s.tab()
 	return nil
 }
 
-func (s *screen) setMDT(p int) {
-	if f := s.field(p); f >= 0 {
-		s.buf[f].fa |= faMDT
+func (s *screen) eraseInput() {
+	for _, f := range s.inputFields() {
+		clear(s.buf[f.start:f.end()])
+		f.ffw &^= ffwMDT
 	}
+	s.home()
 }
 
-// enterText types text, one rune at a time, stopping at the first error.
-func (s *screen) enterText(text string) error {
-	for len(text) > 0 {
-		_, n := utf8.DecodeRuneInString(text)
-		if err := s.editable(); err != nil {
-			return err
+func (s *screen) tab() {
+	in := s.inputFields()
+	for _, f := range in {
+		if f.start > s.cursor {
+			s.cursor = f.start
+			return
 		}
-		r := rune(text[0])
-		c, ok := encode(r, s.cp)
-		if !ok {
-			return ErrUnmappable
-		}
-		if err := s.putCharacter(c, true); err != nil {
-			return err
-		}
-		text = text[n:]
 	}
-	return nil
+	s.home()
 }
 
-// fieldEnd returns the positions from the cursor to the end of its field
-// (to the end of the buffer if unformatted).
-func (s *screen) fieldEnd() (ps []int) {
-	formatted := s.field(s.cursor) >= 0
-	for p := s.cursor; !s.buf[p].isFA && len(ps) < len(s.buf); p = s.inc(p) {
-		ps = append(ps, p)
-		if !formatted && p == len(s.buf)-1 {
-			break
+func (s *screen) backTab() {
+	in := s.inputFields()
+	for _, f := range slices.Backward(in) {
+		if f.start < s.cursor {
+			s.cursor = f.start
+			return
 		}
 	}
-	return ps
-}
-
-// makeRoom shifts the field right from the cursor up to its first null.
-func (s *screen) makeRoom() bool {
-	ps := s.fieldEnd()
-	if len(ps) == 0 {
-		return false
+	if len(in) > 0 {
+		s.cursor = in[len(in)-1].start
 	}
-	last := ps[len(ps)-1]
-	if s.buf[last].ch != 0 && s.buf[last].ch != 0x40 {
-		return false
-	}
-	for i := len(ps) - 1; i > 0; i-- {
-		s.buf[ps[i]] = s.buf[ps[i-1]]
-	}
-	return true
 }
 
 // newline moves to the first input position on or after the next line.
 func (s *screen) newline() {
 	p := (s.cursor/s.cols + 1) % s.rows * s.cols
-	f := s.field(p)
-	if f < 0 {
-		s.cursor = p
-		return
-	}
-	protected := s.buf[f].fa&faProtected != 0
-	for range s.buf {
-		if c := s.buf[p]; c.isFA {
-			protected = c.fa&faProtected != 0
-		} else if !protected {
-			s.cursor = p
+	for _, f := range s.inputFields() {
+		if f.end() > p {
+			s.cursor = max(p, f.start)
 			return
 		}
-		p = s.inc(p)
 	}
-	s.cursor = 0
+	s.home()
 }
-
-func (s *screen) delete() error {
-	if err := s.editable(); err != nil {
-		return err
-	}
-	ps := s.fieldEnd()
-	for i, p := range ps {
-		c := cell{}
-		if i+1 < len(ps) {
-			c = s.buf[ps[i+1]]
-		}
-		s.buf[p] = c
-	}
-	s.setMDT(s.cursor)
-	return nil
-}
-
-// backspace removes the character before the cursor, stopping at the field start.
-func (s *screen) backspace() error {
-	if err := s.editable(); err != nil {
-		return err
-	}
-	p := s.dec(s.cursor)
-	if s.buf[p].isFA || (s.cursor == 0 && s.field(0) < 0) {
-		return nil
-	}
-	s.cursor = p
-	return s.delete()
-}
-
-func (s *screen) eraseEOF() error {
-	if err := s.editable(); err != nil {
-		return err
-	}
-	for _, p := range s.fieldEnd() {
-		s.buf[p] = cell{}
-	}
-	s.setMDT(s.cursor)
-	return nil
-}
-
-func (s *screen) eraseInput() error {
-	if s.lock != Unlocked {
-		return ErrLocked
-	}
-	s.eraseAllUnprotected()
-	return nil
-}
-
-func (s *screen) eraseAllUnprotected() {
-	if s.field(0) < 0 {
-		clear(s.buf)
-		s.cursor = 0
-	} else {
-		s.eraseUnprotected(0, 0)
-		s.resetMDT(true)
-		s.cursor = s.firstInput(len(s.buf) - 1)
-	}
-	s.lock, s.aid = Unlocked, aidNone
-}
-
-func (s *screen) tab() { s.cursor = s.firstInput(s.cursor) }
-
-func (s *screen) backTab() {
-	p := s.dec(s.cursor)
-	for range s.buf {
-		if s.isInputStart(p) && s.inc(p) != s.cursor {
-			s.cursor = s.inc(p)
-			return
-		}
-		p = s.dec(p)
-	}
-	s.cursor = 0
-}
-
-func (s *screen) home() { s.cursor = s.firstInput(len(s.buf) - 1) }
 
 func (s *screen) move(delta int) {
 	s.cursor = (s.cursor + delta + len(s.buf)) % len(s.buf)
-	s.alignCursor()
-}
-
-func (s *screen) alignCursor() {
-	if s.buf[s.cursor].isFA {
-		s.cursor = s.inc(s.cursor)
-	}
 }
 
 func (s *screen) setCursor(row, col int) error {
@@ -214,68 +241,31 @@ func (s *screen) setCursor(row, col int) error {
 		return ErrRange
 	}
 	s.cursor = row*s.cols + col
-	s.alignCursor()
 	return nil
 }
 
-// attention handles an AID key and returns the inbound data to send, nil if none.
-func (s *screen) attention(aid byte) ([]byte, error) {
-	if s.lock != Unlocked {
-		return nil, ErrLocked
+func (s *screen) reset() {
+	if s.lock == LockSystem {
+		return
 	}
-	s.aid, s.lock = aid, LockSystem
-	return s.readInputFields(), nil
+	if s.savedLine != nil {
+		copy(s.buf[s.errorAt:], s.savedLine)
+		s.savedLine = nil
+	}
+	s.lock, s.insert = Unlocked, false
 }
 
-func (s *screen) putCharacter(c cell, advance bool) error {
-	if s.insert && !s.makeRoom() {
-		s.lock = LockOverflow
-		return ErrOverflow
-	}
-	s.buf[s.cursor] = c
-	s.setMDT(s.cursor)
-	if !advance {
-		return nil
-	}
-	s.advance()
-	return nil
-}
-
-func (s *screen) advance() {
-	s.cursor = s.inc(s.cursor)
-	if c := s.buf[s.cursor]; c.isFA {
-		if c.fa&faProtected != 0 {
-			s.cursor = s.firstInput(s.cursor)
-		} else {
-			s.cursor = s.inc(s.cursor)
+// checkMandatory rejects Enter while a mandatory field is unsatisfied.
+func (s *screen) checkMandatory() error {
+	for _, f := range s.inputFields() {
+		missing := f.ffw&ffwMandatoryEnter != 0 && !f.modified()
+		if f.ffw&ffwAdjust == adjustMandatory && f.modified() {
+			missing = slices.Contains(s.buf[f.start:f.end()], 0)
+		}
+		if missing {
+			s.cursor, s.lock = f.start, LockMandatory
+			return ErrMandatory
 		}
 	}
-}
-
-func (s *screen) special(ch byte, dup bool) error {
-	if err := s.editable(); err != nil {
-		return err
-	}
-	if err := s.putCharacter(cell{ch: ch}, !dup); err != nil {
-		return err
-	}
-	if dup {
-		s.tab()
-	}
 	return nil
 }
-
-func (s *screen) cursorSelect() ([]byte, error) {
-	if s.lock != Unlocked {
-		return nil, ErrLocked
-	}
-	f := s.field(s.cursor)
-	if f < 0 {
-		return nil, ErrNotSupported
-	}
-	s.buf[f].fa |= faMDT
-	return s.attention(aidSelect)
-}
-
-var _ = errors.New // reserved
-var _ = time.Time{} // reserved

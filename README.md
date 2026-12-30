@@ -1,18 +1,19 @@
 # Kalium5250
 
-A TN5250 / TN5250E client library in Go, for 5250 midrange sessions (AS/400, iSeries).
+A TN5250 client library in Go (RFC 1205, RFC 4777), for 5250 midrange sessions (AS/400, IBM i).
 
-**Status: early.** Core library only: connect, negotiate TN5250E, render 5250 screens,
-and send keyboard input. Partitions, IND$FILE transfers, printer sessions and NVT are
-not yet implemented. It has not been run against a real AS/400 or iSeries.
+**Status: early.** Tested against PUB400.COM (IBM i 7.5): sign-on (with and without TLS),
+menus, command prompting and WRKACTJOB. 27x132 screens and the 5250 Query reply are
+untested on a real host. Enhanced (GUI) 5250, printer sessions, DBCS and file transfer
+are not implemented.
 
 ## Library
 
 ```go
 s, err := kalium5250.Dial(ctx, kalium5250.Config{
-	Address: "host.example.com:23",
-	Model:   0, // 0 (24x80, the default) or 1 (27x132)
-	LUName:  "MYDEV",
+	Address:    "host.example.com:23",
+	Model:      0, // 0 (24x80, the default) or 1 (also 27x132)
+	DeviceName: "MYDEV",
 })
 if err != nil {
 	return err
@@ -34,14 +35,25 @@ for range s.Updates() { // coalesced change notifications
 
 `ctx` bounds only `Dial`. `Session` is safe for concurrent use.
 
-## Example client
+## Terminal client
 
 ```
-go run ./cmd/k5250 [-model 0|1] [-lu NAME] [-debug] host:port
+go run ./cmd/k5250 [-tls] [-model 0|1] [-device NAME] [-debug] host[:port]
 ```
 
-Type text and press Enter to send. The screen is redrawn on each update.
-`-debug` shows Telnet negotiation on stderr.
+The default port is 23, or 992 with `-tls`. `-debug` logs to stderr, including host
+records with screen contents; redirect it to a file.
+
+| Key | Action |
+|-----|--------|
+| Enter, Tab, Shift+Tab, arrows, Home, Backspace, Del, Ins | as labelled |
+| F1-F12, Shift+F1-F12 | F1-F24 (also Esc then `1`..`9` `0` `-` `=` for F1-F12) |
+| PgUp, PgDn | roll |
+| Esc | Reset (clears a `host error` or other input error) |
+| Ctrl+X, Ctrl+K | Field Exit, Field Minus |
+| Ctrl+E, Ctrl+N | Erase EOF, New Line |
+| Ctrl+L, Ctrl+A, Ctrl+O, Ctrl+U | Clear, Attn, SysReq, Help |
+| Ctrl+] | quit |
 
 ## License
 

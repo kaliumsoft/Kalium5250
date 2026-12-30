@@ -1,227 +1,152 @@
 package kalium5250
 
 import (
+	"bytes"
+	"context"
+	"io"
+	"net"
+	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/text/encoding/charmap"
 )
 
-// faField is a field attribute byte: unprotected, displayed, default color.
-const faField = faAttribute | faDisplay // 0x80 | 0x10 = 0x90
+func ebc(s string) []byte {
+	b, err := charmap.CodePage037.NewEncoder().Bytes([]byte(s))
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
 
-// buildWriteScreen constructs a screen from a WTD-like byte stream: WCC,
-// then orders. Used to simulate host-sent screens in tests.
-func buildWriteScreen(t *testing.T, data []byte) *screen {
+func cat(parts ...any) (out []byte) {
+	for _, p := range parts {
+		switch v := p.(type) {
+		case int:
+			out = append(out, byte(v))
+		case string:
+			out = append(out, ebc(v)...)
+		case []byte:
+			out = append(out, v...)
+		}
+	}
+	return out
+}
+
+// form is a screen with a title, a 5 wide text field and a 4 wide signed field.
+var form = cat(esc, cmdClearUnit, esc, cmdWTD, 0, 0x08,
+	orderSBA, 1, 2, 0x22, "Sign On",
+	orderSBA, 6, 10, orderSF, 0x40, 0x20, 0x24, 0, 5,
+	orderSBA, 7, 10, orderSF, 0x47, 0x00, 0x24, 0, 4,
+	esc, cmdReadMDT, 0, 0)
+
+func newTerm(t *testing.T, data []byte) *terminal {
 	t.Helper()
-	s := newScreen(charmap.CodePage037)
-	if err := s.write(data); err != nil {
-		t.Fatalf("write: %v", err)
+	term := &terminal{screen: newScreen(charmap.CodePage037), device: "3179002"}
+	if _, err := term.apply(opPutGet, data); err != nil {
+		t.Fatal(err)
 	}
-	return s
+	return term
 }
 
-func TestScreenWriteCreatesField(t *testing.T) {
-	data := []byte{
-		0x00, // WCC
-		orderSF, faField, // Start Field: unprotected, displayed
-		orderSBA, 0x00, 0x05, // Set Buffer Address to 5
-		'H', 'E', 'L', 'L', 'O',
+func TestWriteAndRead(t *testing.T) {
+	term := newTerm(t, form)
+	sc := term.snapshot()
+	if !strings.Contains(sc.Text(), "Sign On") || sc.Lock != Unlocked || sc.Cursor != 5*80+10 {
+		t.Fatalf("lock=%v cursor=%d\n%s", sc.Lock, sc.Cursor, sc.Text())
 	}
-	s := buildWriteScreen(t, data)
-	if !s.formatted {
-		t.Fatal("expected formatted screen")
+	if err := term.enterText("ab"); err != nil { // monocase field
+		t.Fatal(err)
 	}
-	if !s.buf[0].isFA {
-		t.Fatal("expected field attribute at position 0")
+	term.tab()
+	if err := term.enterText("x"); err != ErrNumeric {
+		t.Fatalf("got %v", err)
 	}
-	if s.buf[0].fa&faProtected != 0 {
-		t.Fatal("expected unprotected field")
+	term.reset()
+	if err := term.enterText("12"); err != nil {
+		t.Fatal(err)
 	}
-	if s.buf[5].ch != 'H' {
-		t.Fatalf("expected 'H' at position 5, got %#x", s.buf[5].ch)
+	if err := term.fieldExit(true); err != nil {
+		t.Fatal(err)
 	}
-	if s.buf[9].ch != 'O' {
-		t.Fatalf("expected 'O' at position 9, got %#x", s.buf[9].ch)
-	}
-}
-
-func TestScreenReadInputFields(t *testing.T) {
-	data := []byte{
-		0x00,
-		orderSF, faField,
-		orderSBA, 0x00, 0x01,
-		'A', 'B', 'C',
-	}
-	s := buildWriteScreen(t, data)
-	s.cursor = 1
-	s.aid = aidEnter
-	out := s.readInputFields()
-	if out[0] != aidEnter {
-		t.Fatalf("expected AID Enter, got %#x", out[0])
-	}
-	if len(out) < 6 {
-		t.Fatalf("expected at least 6 bytes, got %d", len(out))
-	}
-	if out[1] != 0 || out[2] != 1 {
-		t.Fatalf("expected cursor address 1, got %d,%d", out[1], out[2])
-	}
-	if out[3] != 0 || out[4] != 1 || out[5] != 'A' {
-		t.Fatalf("expected data (0,1,'A') at out[3:6], got %v", out[3:6])
+	got := term.fieldData(cmdReadMDT, aidEnter)
+	want := cat(6, 11, aidEnter, orderSBA, 6, 11, "AB", orderSBA, 7, 11, 0x40, 0xf1, 0xd2)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("got  %x\nwant %x", got, want)
 	}
 }
 
-func TestScreenTypedTextAppears(t *testing.T) {
-	s := newScreen(charmap.CodePage037)
-	s.buf[0] = cell{isFA: true, fa: faField}
-	s.buf[1].ch = 0
-	s.formatted = true
-	s.lock = Unlocked
-	s.cursor = 1
-
-	if err := s.enterText("ABC"); err != nil {
-		t.Fatalf("enterText: %v", err)
+func TestErrorLineAndSaveRestore(t *testing.T) {
+	term := newTerm(t, form)
+	replies, err := term.apply(2, []byte{esc, cmdSaveScreen})
+	if err != nil || len(replies) != 1 {
+		t.Fatal(replies, err)
 	}
-	ea, _ := encode('A', charmap.CodePage037)
-	eb, _ := encode('B', charmap.CodePage037)
-	ec, _ := encode('C', charmap.CodePage037)
-	if s.buf[1].ch != ea.ch {
-		t.Fatalf("expected EBCDIC 'A' (%#x) at position 1, got %#x", ea.ch, s.buf[1].ch)
+	if _, err := term.apply(3, cat(esc, cmdClearUnit, esc, cmdWriteError, "bad")); err != nil {
+		t.Fatal(err)
 	}
-	if s.buf[2].ch != eb.ch {
-		t.Fatalf("expected EBCDIC 'B' (%#x) at position 2, got %#x", eb.ch, s.buf[2].ch)
+	if term.lock != LockHost || !strings.HasSuffix(strings.TrimRight(term.snapshot().Text(), " "), "bad") {
+		t.Fatal("no error line")
 	}
-	if s.buf[3].ch != ec.ch {
-		t.Fatalf("expected EBCDIC 'C' (%#x) at position 3, got %#x", ec.ch, s.buf[3].ch)
+	term.reset()
+	if strings.Contains(term.snapshot().Text(), "bad") {
+		t.Fatal("error line not restored")
 	}
-}
-
-func TestScreenProtectedPositionLocked(t *testing.T) {
-	s := newScreen(charmap.CodePage037)
-	s.buf[0] = cell{isFA: true, fa: faAttribute | faProtected | faDisplay}
-	s.buf[1].ch = 0
-	s.formatted = true
-	s.lock = Unlocked
-	s.cursor = 0 // on the field attribute itself
-
-	if err := s.enterText("A"); err == nil {
-		t.Fatal("expected ErrProtected for typing into protected position")
+	if _, err := term.apply(5, replies[0].data); err != nil {
+		t.Fatal(err)
 	}
-	if s.lock != LockProtected {
-		t.Fatalf("expected LockProtected, got %v", s.lock)
+	if !strings.Contains(term.snapshot().Text(), "Sign On") || len(term.inputFields()) != 2 || term.read != cmdReadMDT {
+		t.Fatal("not restored")
 	}
 }
 
-func TestScreenTabMovesToNextField(t *testing.T) {
-	s := newScreen(charmap.CodePage037)
-	s.buf[0] = cell{isFA: true, fa: faField}
-	s.buf[4] = cell{isFA: true, fa: faField}
-	s.formatted = true
-	s.lock = Unlocked
-	s.cursor = 1
-
-	s.tab()
-	if s.cursor != 5 {
-		t.Fatalf("expected cursor at 5 (first input of field 2), got %d", s.cursor)
+func TestMalformedHostData(t *testing.T) {
+	for _, data := range [][]byte{
+		{esc}, {0x99, 0x11}, {esc, cmdWTD}, {esc, cmdWTD, 0, 0, orderSBA, 99, 99},
+		{esc, cmdWTD, 0, 0, orderSF, 0x40}, {esc, cmdWSF, 0, 0},
+		{esc, cmdWTD, 0, 0, orderWDSF, 0, 0},
+	} {
+		term := &terminal{screen: newScreen(charmap.CodePage037)}
+		if _, err := term.apply(opPutGet, data); err == nil {
+			t.Errorf("%x: no error", data)
+		}
 	}
 }
 
-func TestScreenBackspace(t *testing.T) {
-	s := newScreen(charmap.CodePage037)
-	s.buf[0] = cell{isFA: true, fa: faField}
-	s.buf[1].ch = encodeChar('A')
-	s.buf[2].ch = encodeChar('B')
-	s.buf[3].ch = encodeChar('C')
-	s.formatted = true
-	s.lock = Unlocked
-	s.cursor = 4 // after "ABC"
-
-	if err := s.backspace(); err != nil {
-		t.Fatalf("backspace: %v", err)
+func TestSession(t *testing.T) {
+	client, host := net.Pipe()
+	got := make(chan []byte, 1)
+	go func() {
+		rec := cat(0, 10+len(form), 0x12, 0xa0, 0, 0, 4, 0, 0, opPutGet, form, tnIAC, tnEOR)
+		host.Write([]byte{tnIAC, tnWILL, optBinary})
+		io.ReadFull(host, make([]byte, 3))
+		host.Write(rec)
+		b := make([]byte, 64)
+		n, _ := host.Read(b)
+		got <- b[:n]
+		host.Close()
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	s, err := Dial(ctx, Config{Conn: client})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if s.cursor != 3 {
-		t.Fatalf("expected cursor at 3, got %d", s.cursor)
+	defer s.Close()
+	if err := s.PF(3); err != nil {
+		t.Fatal(err)
 	}
-	if s.buf[3].ch != 0 {
-		t.Fatalf("expected position 3 cleared, got %#x", s.buf[3].ch)
-	}
-}
-
-func TestScreenEraseEOF(t *testing.T) {
-	s := newScreen(charmap.CodePage037)
-	s.buf[0] = cell{isFA: true, fa: faField}
-	s.buf[1].ch = encodeChar('A')
-	s.buf[2].ch = encodeChar('B')
-	s.buf[3].ch = encodeChar('C')
-	s.formatted = true
-	s.lock = Unlocked
-	s.cursor = 2
-
-	if err := s.eraseEOF(); err != nil {
-		t.Fatalf("eraseEOF: %v", err)
-	}
-	if s.buf[2].ch != 0 || s.buf[3].ch != 0 {
-		t.Fatal("expected positions 2-3 cleared")
-	}
-	if s.buf[1].ch != encodeChar('A') {
-		t.Fatal("expected position 1 unchanged")
+	want := []byte{0, 13, 0x12, 0xa0, 0, 0, 4, 0, 0, opPutGet, 6, 11, 0x33, tnIAC, tnEOR}
+	if b := <-got; !bytes.Equal(b, want) {
+		t.Fatalf("got  %x\nwant %x", b, want)
 	}
 }
 
-func TestScreenEraseInput(t *testing.T) {
-	s := newScreen(charmap.CodePage037)
-	s.buf[0] = cell{isFA: true, fa: faField}
-	s.buf[1].ch = encodeChar('A')
-	s.buf[2].ch = encodeChar('B')
-	s.formatted = true
-	s.lock = Unlocked
-
-	if err := s.eraseInput(); err != nil {
-		t.Fatalf("eraseInput: %v", err)
-	}
-	if s.buf[1].ch != 0 || s.buf[2].ch != 0 {
-		t.Fatal("expected input fields cleared")
+func TestQueryReply(t *testing.T) {
+	term := newTerm(t, form)
+	r, err := term.apply(opPutGet, []byte{esc, cmdWSF, 0, 5, 0xd9, 0x70, 0})
+	if err != nil || len(r) != 1 || len(r[0].data) != 3+0x3a {
+		t.Fatal(r, err)
 	}
 }
-
-func TestScreenReset(t *testing.T) {
-	s := newScreen(charmap.CodePage037)
-	s.lock = LockProtected
-	s.insert = true
-
-	s.lock = Unlocked
-	s.insert = false
-
-	if s.lock != Unlocked {
-		t.Fatal("expected lock cleared")
-	}
-	if s.insert {
-		t.Fatal("expected insert mode off")
-	}
-}
-
-func TestSnapshotCellFields(t *testing.T) {
-	s := newScreen(charmap.CodePage037)
-	s.buf[0] = cell{isFA: true, fa: faAttribute | faProtected | faDisplay}
-	s.buf[1].ch = encodeChar('X')
-	s.formatted = true
-	sc := s.snapshot()
-	if !sc.Cells[0].FieldStart {
-		t.Fatal("expected FieldStart on attribute position")
-	}
-	if !sc.Cells[1].Protected {
-		t.Fatal("expected cell 1 to be protected")
-	}
-	if sc.Cells[1].Rune != 'X' {
-		t.Fatalf("expected 'X', got %q", sc.Cells[1].Rune)
-	}
-}
-
-func encodeChar(r rune) byte {
-	c, ok := encode(r, charmap.CodePage037)
-	if !ok {
-		return 0
-	}
-	return c.ch
-}
-
-var _ = struct{}{} // reserved

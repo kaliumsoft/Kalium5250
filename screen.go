@@ -1,19 +1,18 @@
 package kalium5250
 
 import (
+	"slices"
 	"strings"
-	"time"
 
 	"golang.org/x/text/encoding/charmap"
 )
 
-// Color is a 5250 extended color.
+// Color is a 5250 display color.
 type Color uint8
 
-// Extended colors. ColorDefault means the host did not choose one.
+// Colors selected by the 5250 display attributes.
 const (
-	ColorDefault Color = iota
-	ColorGreen
+	ColorGreen Color = iota
 	ColorWhite
 	ColorRed
 	ColorBlue
@@ -22,63 +21,48 @@ const (
 	ColorYellow
 )
 
-// Highlight is a 5250 extended highlighting value.
-type Highlight uint8
-
-// Highlighting values.
-const (
-	HighlightNone Highlight = iota
-	HighlightBlink
-	HighlightReverse
-	HighlightUnderline
-)
-
 // Cell is one screen position.
 type Cell struct {
-	Rune       rune // never a control character; ' ' for nulls, attributes and hidden text
-	Color      Color
-	Background Color
-	Highlight  Highlight
-	Underline  bool
+	Rune  rune // never a control character; ' ' for nulls, attributes and hidden text
+	Color Color
 
-	FieldStart  bool // the position holds a field attribute
-	Protected   bool
-	Numeric     bool
-	Hidden      bool
-	Intensified bool
-	Modified    bool
+	Reverse, Underline, Blink, Hidden bool
+
+	Attribute bool // the position holds a display attribute
+	Input     bool // the position is inside an input field
 }
 
 // Lock is the keyboard state.
 type Lock uint8
 
-// Keyboard states.
+// Keyboard states. All but Unlocked and LockSystem are cleared by Reset.
 const (
-	Unlocked Lock = iota
-	LockSystem      // waiting for the host
-	LockProtected   // operator error: input into a protected position (Reset clears)
-	LockNumeric     // operator error: non-numeric input into a numeric field (Reset clears)
-	LockOverflow    // operator error: no room to insert (Reset clears)
-	LockInput       // a queued key could not be applied (Reset clears)
-	LockValidation  // field exit or entry failed
+	Unlocked      Lock = iota
+	LockSystem         // waiting for the host
+	LockHost           // the host reported an operator error
+	LockProtected      // input into a protected position
+	LockNumeric        // non-numeric input into a numeric field
+	LockOverflow       // no room to insert
+	LockMandatory      // a mandatory field is empty or not filled
 )
+
+func (l Lock) String() string {
+	return [...]string{"ready", "wait", "host error", "protected", "numeric only", "no room", "mandatory field"}[l]
+}
 
 // Screen is a snapshot of the display.
 type Screen struct {
-	Rows, Cols int
-	Cells      []Cell // row-major, Rows*Cols
-	Cursor     int    // index into Cells
-	Formatted  bool   // any field attribute present in the buffer
-	Lock       Lock
-	Insert     bool // insert mode is on
+	Rows, Cols     int
+	Cells          []Cell // row-major, Rows*Cols
+	Cursor         int    // index into Cells
+	Lock           Lock
+	Insert         bool // insert mode is on
+	MessageWaiting bool
+	Alarms         uint64 // increments each time the host sounds the alarm
 }
 
 // At returns the cell at a zero-based row and column.
 func (s Screen) At(row, col int) Cell { return s.Cells[row*s.Cols+col] }
-
-func (s Screen) validGrid() bool {
-	return s.Cols > 0 && s.Rows > 0 && len(s.Cells)%s.Cols == 0 && len(s.Cells)/s.Cols == s.Rows
-}
 
 // Text returns the screen as Rows lines separated by newlines.
 func (s Screen) Text() string {
@@ -92,181 +76,182 @@ func (s Screen) Text() string {
 	return b.String()
 }
 
-// Field attribute bits (5250). Bit 7 is always set on a field attribute byte.
+// Field format word bits (first byte high, second byte low).
 const (
-	faAttribute = 0x80 // marks this byte as a field attribute
-	faProtected = 0x40
-	faMDT       = 0x20
-	faDisplay   = 0x10 // 0 = non-display (hidden)
-	faIntense   = 0x08
-	faColorMask = 0x07
+	ffwBypass         = 0x2000
+	ffwDup            = 0x1000
+	ffwMDT            = 0x0800
+	ffwShift          = 0x0700
+	ffwAutoEnter      = 0x0080
+	ffwMonocase       = 0x0020
+	ffwMandatoryEnter = 0x0008
+	ffwAdjust         = 0x0007
 )
 
-// cell is a buffer position. On a field attribute, fg/bg/hl describe the field.
-type cell struct {
-	ch   byte // EBCDIC
-	isFA bool
-	fa   byte
-	fg, bg, hl byte // raw extended attribute values, 0 = default
+// Shift/edit values of ffwShift.
+const (
+	shiftAlphaOnly     = 0x0100
+	shiftNumeric       = 0x0200
+	shiftNumericOnly   = 0x0300
+	shiftDigitsOnly    = 0x0500
+	shiftIO            = 0x0600
+	shiftSignedNumeric = 0x0700
+)
+
+const (
+	adjustZero      = 5
+	adjustBlank     = 6
+	adjustMandatory = 7
+)
+
+// field is one entry of the format table. start is the first data position;
+// the leading display attribute is just before it.
+type field struct {
+	start, length int
+	ffw           uint16
 }
+
+func (f *field) end() int       { return f.start + f.length } // exclusive
+func (f *field) input() bool    { return f.ffw&ffwBypass == 0 }
+func (f *field) modified() bool { return f.ffw&ffwMDT != 0 }
 
 type screen struct {
-	cp      *charmap.Charmap
-	buf     []cell
+	cp         *charmap.Charmap
 	rows, cols int
-	cursor  int
-	lock    Lock
-	aid     byte
-	insert  bool
-	alarms  uint64
-	formatted bool
-	dirty   bool // unformatted buffer modified by local input
+	buf        []byte // EBCDIC; 0x20-0x3f are display attributes
+	fields     []field
+	cursor     int
+	lock       Lock
+	insert     bool
+	message    bool
+	alarms     uint64
+
+	errorRow  int     // zero-based, -1 for the last row
+	pfMask    [3]byte // command keys that send no field data
+	savedLine []byte  // line replaced by a host error message
+	errorAt   int
 }
 
-var modelSizes = map[int][2]int{0: {24, 80}, 1: {27, 132}}
-
 func newScreen(cp *charmap.Charmap) *screen {
-	s := &screen{cp: cp, aid: aidNone, lock: LockSystem}
-	s.rows, s.cols = 24, 80
-	s.buf = make([]cell, s.rows*s.cols)
+	s := &screen{cp: cp, lock: LockSystem}
+	s.resize(24, 80)
 	return s
 }
 
-func (s *screen) inc(p int) int { return (p + 1) % len(s.buf) }
-func (s *screen) dec(p int) int { return (p + len(s.buf) - 1) % len(s.buf) }
+func (s *screen) resize(rows, cols int) {
+	s.rows, s.cols = rows, cols
+	s.buf = make([]byte, rows*cols)
+	s.clearFormat()
+	s.cursor, s.insert = 0, false
+}
 
-// field returns the position of the attribute governing p, wrapping, or -1 if unformatted.
-func (s *screen) field(p int) int {
-	for range s.buf {
-		if s.buf[p].isFA {
-			return p
+func (s *screen) clearFormat() {
+	s.fields, s.savedLine = nil, nil
+	s.errorRow, s.pfMask = -1, [3]byte{}
+}
+
+func isAttr(b byte) bool { return b >= 0x20 && b <= 0x3f }
+
+// fieldAt returns the field containing p, or nil.
+func (s *screen) fieldAt(p int) *field {
+	for i := range s.fields {
+		if f := &s.fields[i]; p >= f.start && p < f.end() {
+			return f
 		}
-		p = s.dec(p)
 	}
-	return -1
+	return nil
 }
 
-func (s *screen) protected(p int) bool {
-	f := s.field(p)
-	return f >= 0 && (f == p || s.buf[f].fa&faProtected != 0)
-}
-
-func (s *screen) isInputStart(p int) bool {
-	c := s.buf[p]
-	return c.isFA && c.fa&faProtected == 0 && !s.buf[s.inc(p)].isFA
-}
-
-// firstInput returns the position of the first unprotected field whose
-// attribute is at or after from, wrapping, or 0 if there is none.
-func (s *screen) firstInput(from int) int {
-	p := from
-	for range s.buf {
-		if s.isInputStart(p) {
-			return s.inc(p)
-		}
-		p = s.inc(p)
-	}
-	return 0
-}
-
-// eraseUnprotected nulls unprotected positions from start up to stop, wrapping
-// (start == stop means the whole buffer), in one pass.
-func (s *screen) eraseUnprotected(start, stop int) {
-	f := s.field(start)
-	prot := f >= 0 && s.buf[f].fa&faProtected != 0
-	p := start
-	for {
-		if c := s.buf[p]; c.isFA {
-			prot = c.fa&faProtected != 0
-		} else if !prot {
-			s.buf[p] = cell{}
-		}
-		if p = s.inc(p); p == stop {
+func (s *screen) addField(f field) {
+	for i := range s.fields {
+		if s.fields[i].start == f.start {
+			s.fields[i] = f
 			return
 		}
 	}
+	i, _ := slices.BinarySearchFunc(s.fields, f.start, func(f field, p int) int { return f.start - p })
+	s.fields = slices.Insert(s.fields, i, f)
 }
 
-func (s *screen) eraseAll() {
-	clear(s.buf)
-	s.cursor = 0
-	s.formatted = false
-	s.lock, s.aid = Unlocked, aidNone
-}
-
-func (s *screen) resetMDT(unprotectedOnly bool) {
-	s.dirty = false
-	for i := range s.buf {
-		if c := &s.buf[i]; c.isFA && (!unprotectedOnly || c.fa&faProtected == 0) {
-			c.fa &^= faMDT
-		}
-	}
-}
-
-func (s *screen) decode(c cell) rune {
-	return decode(c, s.cp)
-}
-
-func colorOf(v byte) Color {
-	switch v & 0x07 {
-	case 1:
-		return ColorGreen
-	case 2:
-		return ColorWhite
-	case 3:
-		return ColorRed
-	case 4:
-		return ColorBlue
-	case 5:
-		return ColorPink
-	case 6:
-		return ColorTurquoise
-	case 7:
-		return ColorYellow
-	}
-	return ColorDefault
-}
-
-func highlightOf(v byte) Highlight {
-	switch v & 0x08 {
-	case 0x08:
-		return HighlightUnderline
-	}
-	return HighlightNone
-}
-
-func pick(a, b byte) byte {
-	if a != 0 {
-		return a
-	}
-	return b
-}
-
-func (s *screen) snapshot() Screen {
-	out := Screen{Rows: s.rows, Cols: s.cols, Cells: make([]Cell, len(s.buf)), Cursor: s.cursor, Lock: s.lock, Insert: s.insert}
-	out.Formatted = s.formatted
-	var fa cell
-	for i, c := range s.buf {
-		if c.isFA {
-			fa = c
-		}
-		o := &out.Cells[i]
-		o.Rune = ' '
-		o.Color = colorOf(pick(c.fg, fa.fg))
-		o.Background = colorOf(pick(c.bg, fa.bg))
-		o.Highlight = highlightOf(pick(c.hl, fa.hl))
-		o.FieldStart = c.isFA
-		if out.Formatted {
-			o.Protected = fa.fa&faProtected != 0
-			o.Hidden = fa.fa&faDisplay == 0
-			o.Intensified = fa.fa&faIntense != 0
-			o.Modified = fa.fa&faMDT != 0
-		}
-		if !c.isFA && !o.Hidden {
-			o.Rune = s.decode(c)
+// inputFields returns the unprotected fields in screen order.
+func (s *screen) inputFields() (out []*field) {
+	for i := range s.fields {
+		if s.fields[i].input() {
+			out = append(out, &s.fields[i])
 		}
 	}
 	return out
 }
 
-var _ = time.Time{} // reserved
+func (s *screen) home() {
+	if in := s.inputFields(); len(in) > 0 {
+		s.cursor = in[0].start
+		return
+	}
+	s.cursor = 0
+}
+
+// attribute fills in the appearance selected by display attribute a.
+func attribute(a byte, c *Cell) {
+	n := a & 0x1f
+	switch {
+	case n&0x07 == 0x07:
+		c.Hidden = true
+		return
+	case n < 8:
+		c.Color = [8]Color{ColorGreen, ColorGreen, ColorWhite, ColorWhite, ColorGreen, ColorGreen, ColorWhite}[n]
+		c.Reverse, c.Underline = n&1 != 0, n&4 != 0
+	case n < 16:
+		c.Color = ColorRed
+		c.Reverse = n&1 != 0
+		c.Blink = n == 0x0a || n == 0x0b || n == 0x0e
+		c.Underline = n >= 0x0c
+	case n < 24:
+		c.Color = [8]Color{ColorTurquoise, ColorTurquoise, ColorYellow, ColorYellow, ColorTurquoise, ColorTurquoise, ColorYellow}[n-16]
+		c.Reverse, c.Underline = n&1 != 0, n >= 0x14
+	default:
+		c.Color = [8]Color{ColorPink, ColorPink, ColorBlue, ColorBlue, ColorPink, ColorPink, ColorBlue}[n-24]
+		c.Reverse, c.Underline = n&1 != 0, n >= 0x1c
+	}
+}
+
+func (s *screen) decode(b byte) rune {
+	if b < 0x40 || b == 0xff {
+		return ' '
+	}
+	if r := s.cp.DecodeByte(b); r >= ' ' && (r < 0x7f || r >= 0xa0) {
+		return r
+	}
+	return ' '
+}
+
+func (s *screen) snapshot() Screen {
+	out := Screen{Rows: s.rows, Cols: s.cols, Cells: make([]Cell, len(s.buf)), Cursor: s.cursor,
+		Lock: s.lock, Insert: s.insert, MessageWaiting: s.message, Alarms: s.alarms}
+	attr := byte(0x20)
+	for i, b := range s.buf {
+		c := &out.Cells[i]
+		if isAttr(b) {
+			attr = b
+			c.Rune, c.Attribute = ' ', true
+			continue
+		}
+		attribute(attr, c)
+		c.Rune = ' '
+		if !c.Hidden {
+			c.Rune = s.decode(b)
+		}
+		switch b { // Dup and Field Mark markers
+		case 0x1c:
+			c.Rune = '*'
+		case 0x1e:
+			c.Rune = ';'
+		}
+	}
+	for _, f := range s.inputFields() {
+		for p := f.start; p < f.end(); p++ {
+			out.Cells[p].Input = true
+		}
+	}
+	return out
+}

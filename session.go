@@ -1,4 +1,4 @@
-// Package kalium5250 is a TN5250 / TN5250E client for 5250 midrange sessions.
+// Package kalium5250 is a TN5250 client (RFC 1205, RFC 4777) for 5250 midrange sessions.
 package kalium5250
 
 import (
@@ -10,7 +10,6 @@ import (
 	"net"
 	"strings"
 	"sync"
-	"time"
 
 	"golang.org/x/text/encoding/charmap"
 )
@@ -23,70 +22,54 @@ type Config struct {
 	// TLS enables TLS. Certificates are verified unless the caller's config
 	// says otherwise.
 	TLS *tls.Config
-	// StartTLS requires a Telnet STARTTLS upgrade before returning a session.
-	StartTLS bool
-	// Model is the 5250 model: 0 (24x80, the default) or 1 (27x132).
+	// Model is the 5250 model: 0 (24x80, the default) or 1 (also 27x132).
 	Model int
-	// LUName optionally requests a specific logical unit.
-	LUName string
-	// DisableTN5250E forces classic TN5250 negotiation (no enhanced functions).
-	DisableTN5250E bool
-	// TerminalType overrides the generated terminal identity.
+	// DeviceName optionally requests a specific virtual device.
+	DeviceName string
+	// TerminalType overrides the terminal identity chosen from Model.
 	TerminalType string
 	// CodePage is the host EBCDIC code page. The default is charmap.CodePage037.
 	CodePage *charmap.Charmap
 	// Conn is an already-open connection to use. Dial takes ownership of it.
 	Conn net.Conn
-	// Debug enables verbose Telnet negotiation logging to stderr.
+	// Debug logs negotiation and host records to stderr.
 	Debug bool
+}
+
+var models = []struct{ terminalType, device string }{
+	{"IBM-3179-2", "3179002"},
+	{"IBM-3477-FC", "3477000"},
 }
 
 // Session is a connected 5250 terminal. All methods are safe for concurrent use.
 type Session struct {
-	conn         net.Conn
-	br           *bufio.Reader
-	model        int
-	waitMu       sync.Mutex
-	wake         chan struct{}
-	updates      chan struct{}
-	ready        chan struct{}
-	done         chan struct{}
+	conn      net.Conn
+	br        *bufio.Reader
+	updates   chan struct{}
+	ready     chan struct{}
+	done      chan struct{}
+	readyOnce sync.Once
+	debug     bool
+
+	terminalType, device string
 
 	wmu sync.Mutex // serializes writes to conn
 
-	mu           sync.Mutex // guards the following
-	screen       *screen
-	closed       bool
-	err          error
-	lu           string
-	tn5250e      bool
-	responses    bool
-	remoteEcho   bool
-	seq          uint16
-	sentAt       time.Time
-	lastResponse time.Duration
-	typeahead    bool
-	keys         []queuedKey
-	keyBytes     int
+	mu     sync.Mutex // guards the following
+	term   terminal
+	closed bool
+	err    error
 
-	// Negotiation state, owned by the reader goroutine.
-	us, them           [256]bool
-	debug              bool
-	requestedLU        string
-	luNames            []string
-	luIndex            int
-	disableTN5250E     bool
-	terminalType       string
-	tlsConfig          *tls.Config
-	tlsContext         context.Context
-	startTLS           bool
-	secure             bool
-	sentTType          bool
-	functionsDone      bool
-	readyOnce          sync.Once
+	us, them [256]bool // Telnet options, owned by the reader goroutine
 }
 
-// Dial connects and completes 5250 negotiation.
+const nameChars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-#$@"
+
+func validName(s string, max int) bool {
+	return len(s) <= max && strings.Trim(s, nameChars) == ""
+}
+
+// Dial connects and waits for the first screen record. ctx bounds only Dial.
 func Dial(ctx context.Context, cfg Config) (*Session, error) {
 	conn := cfg.Conn
 	fail := func(err error) (*Session, error) {
@@ -101,19 +84,14 @@ func Dial(ctx context.Context, cfg Config) (*Session, error) {
 	if cfg.CodePage == nil {
 		cfg.CodePage = charmap.CodePage037
 	}
-	if _, ok := modelSizes[cfg.Model]; !ok {
+	if cfg.Model < 0 || cfg.Model >= len(models) {
 		return fail(fmt.Errorf("kalium5250: unsupported model %d", cfg.Model))
 	}
-	if len(cfg.LUName) > 32 || printable([]byte(cfg.LUName)) != cfg.LUName || strings.Contains(cfg.LUName, "@") {
-		return fail(errors.New("kalium5250: invalid LU name"))
+	if !validName(cfg.DeviceName, 10) {
+		return fail(errors.New("kalium5250: invalid device name"))
 	}
-	if len(cfg.TerminalType) > 40 {
-		return fail(fmt.Errorf("kalium5250: invalid terminal type"))
-	}
-	for _, r := range cfg.TerminalType {
-		if !strings.ContainsRune("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-", r) {
-			return fail(fmt.Errorf("kalium5250: invalid terminal type"))
-		}
+	if !validName(cfg.TerminalType, 40) {
+		return fail(errors.New("kalium5250: invalid terminal type"))
 	}
 	if conn == nil {
 		var d net.Dialer
@@ -123,47 +101,34 @@ func Dial(ctx context.Context, cfg Config) (*Session, error) {
 		}
 		conn = c
 	}
-	var tc *tls.Config
-	if cfg.TLS != nil || cfg.StartTLS {
-		tc = &tls.Config{}
-		if cfg.TLS != nil {
-			tc = cfg.TLS.Clone()
-		}
+	if cfg.TLS != nil {
+		tc := cfg.TLS.Clone()
 		if tc.ServerName == "" {
 			if host, _, err := net.SplitHostPort(cfg.Address); err == nil {
 				tc.ServerName = host
 			}
 		}
-		if !cfg.StartTLS {
-			t := tls.Client(conn, tc)
-			if err := t.HandshakeContext(ctx); err != nil {
-				return fail(err)
-			}
-			conn = t
+		t := tls.Client(conn, tc)
+		if err := t.HandshakeContext(ctx); err != nil {
+			return fail(err)
 		}
+		conn = t
 	}
+	m := models[cfg.Model]
 	s := &Session{
-		conn:          conn,
-		br:            bufio.NewReader(conn),
-		model:         cfg.Model,
-		disableTN5250E: cfg.DisableTN5250E, terminalType: cfg.TerminalType,
-		tlsConfig:     tc, tlsContext: ctx, startTLS: cfg.StartTLS, secure: tc != nil && !cfg.StartTLS,
-		debug:         cfg.Debug,
-		screen:        newScreen(cfg.CodePage),
-		updates:       make(chan struct{}, 1),
-		ready:         make(chan struct{}),
-		done:          make(chan struct{}),
-		requestedLU:   cfg.LUName,
-		luNames:       []string{cfg.LUName},
+		conn:         conn,
+		br:           bufio.NewReader(conn),
+		updates:      make(chan struct{}, 1),
+		ready:        make(chan struct{}),
+		done:         make(chan struct{}),
+		debug:        cfg.Debug,
+		terminalType: m.terminalType,
+		device:       strings.ToUpper(cfg.DeviceName),
+		term:         terminal{screen: newScreen(cfg.CodePage), device: m.device},
 	}
-
-	// Kickstart negotiation with servers that wait for the client to offer
-	// BINARY and EOR first.
-	if err := s.initiateNegotiation(); err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("kalium5250: failed to initiate negotiation: %w", err)
+	if cfg.TerminalType != "" {
+		s.terminalType = cfg.TerminalType
 	}
-
 	go s.run()
 	select {
 	case <-s.ready:
@@ -179,14 +144,10 @@ func Dial(ctx context.Context, cfg Config) (*Session, error) {
 func (s *Session) run() {
 	err := s.read()
 	s.mu.Lock()
-	_ = s.closed
-	s.mu.Unlock()
-	s.mu.Lock()
 	if s.closed {
 		err = ErrClosed
 	}
 	s.closed, s.err = true, err
-	s.keys, s.keyBytes = nil, 0
 	s.mu.Unlock()
 	s.conn.Close()
 	close(s.done)
@@ -194,12 +155,6 @@ func (s *Session) run() {
 }
 
 func (s *Session) changed() {
-	s.waitMu.Lock()
-	if s.wake != nil {
-		close(s.wake)
-		s.wake = nil
-	}
-	s.waitMu.Unlock()
 	select {
 	case s.updates <- struct{}{}:
 	default:
@@ -222,57 +177,59 @@ func (s *Session) Err() error {
 // Close disconnects.
 func (s *Session) Close() error {
 	s.mu.Lock()
-	closed, conn := s.closed, s.conn
+	closed := s.closed
 	s.closed = true
-	s.keys, s.keyBytes = nil, 0
 	s.mu.Unlock()
 	if closed {
 		return nil
 	}
-	return conn.Close()
+	return s.conn.Close()
 }
 
 // Snapshot returns a copy of the screen.
 func (s *Session) Snapshot() Screen {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.screen.snapshot()
-}
-
-// MaxSize returns the configured maximum screen size.
-func (s *Session) MaxSize() (rows, cols int) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.screen.rows, s.screen.cols
-}
-
-// Model returns the 5250 model number.
-func (s *Session) Model() int { return s.model }
-
-// LUName returns the logical unit assigned by a TN5250E host, or "".
-func (s *Session) LUName() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.lu
-}
-
-// TN5250E reports whether TN5250E was negotiated (otherwise classic TN5250).
-func (s *Session) TN5250E() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.tn5250e
+	return s.term.snapshot()
 }
 
 // do runs a local keyboard action.
 func (s *Session) do(f func(*screen) error) error {
-	return s.key(func(sc *screen) ([]byte, error) { return nil, f(sc) }, 1)
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return ErrClosed
+	}
+	err := f(s.term.screen)
+	s.mu.Unlock()
+	s.changed()
+	return err
+}
+
+// unlocked runs a local action that needs an unlocked keyboard.
+func (s *Session) unlocked(f func(*screen)) error {
+	return s.do(func(sc *screen) error {
+		if sc.lock != Unlocked {
+			return ErrLocked
+		}
+		f(sc)
+		return nil
+	})
 }
 
 // Type enters text at the cursor.
 func (s *Session) Type(text string) error {
-	return s.key(func(sc *screen) ([]byte, error) {
-		return nil, sc.enterText(text)
-	}, len(text)+1)
+	autoEnter := false
+	err := s.do(func(sc *screen) error {
+		f := sc.fieldAt(sc.cursor)
+		err := sc.enterText(text)
+		autoEnter = err == nil && sc.autoEnter(f)
+		return err
+	})
+	if autoEnter {
+		return s.Enter()
+	}
+	return err
 }
 
 // Backspace removes the character before the cursor within the field.
@@ -285,107 +242,121 @@ func (s *Session) Delete() error { return s.do((*screen).delete) }
 func (s *Session) EraseEOF() error { return s.do((*screen).eraseEOF) }
 
 // EraseInput erases all input fields.
-func (s *Session) EraseInput() error { return s.do((*screen).eraseInput) }
+func (s *Session) EraseInput() error { return s.unlocked((*screen).eraseInput) }
 
-func (s *Session) cursor(f func(*screen)) error {
-	return s.do(func(sc *screen) error { f(sc); sc.alignCursor(); return nil })
+// FieldExit completes the field and moves to the next one.
+func (s *Session) FieldExit() error {
+	return s.do(func(sc *screen) error { return sc.fieldExit(false) })
 }
 
+// FieldMinus is FieldExit for a negative number.
+func (s *Session) FieldMinus() error {
+	return s.do(func(sc *screen) error { return sc.fieldExit(true) })
+}
+
+// Dup fills the rest of the field with the duplicate marker.
+func (s *Session) Dup() error { return s.do((*screen).dup) }
+
 // Tab moves to the next input field.
-func (s *Session) Tab() error { return s.cursor((*screen).tab) }
+func (s *Session) Tab() error { return s.unlocked((*screen).tab) }
 
 // BackTab moves to the start of this or the previous input field.
-func (s *Session) BackTab() error { return s.cursor((*screen).backTab) }
+func (s *Session) BackTab() error { return s.unlocked((*screen).backTab) }
 
 // Home moves to the first input field.
-func (s *Session) Home() error { return s.cursor((*screen).home) }
+func (s *Session) Home() error { return s.unlocked((*screen).home) }
+
+// Newline moves to the first input position of a following line.
+func (s *Session) Newline() error { return s.unlocked((*screen).newline) }
 
 // Up moves the cursor up, wrapping.
-func (s *Session) Up() error { return s.cursor(func(sc *screen) { sc.move(-sc.cols) }) }
+func (s *Session) Up() error { return s.unlocked(func(sc *screen) { sc.move(-sc.cols) }) }
 
 // Down moves the cursor down, wrapping.
-func (s *Session) Down() error { return s.cursor(func(sc *screen) { sc.move(sc.cols) }) }
+func (s *Session) Down() error { return s.unlocked(func(sc *screen) { sc.move(sc.cols) }) }
 
 // Left moves the cursor left, wrapping.
-func (s *Session) Left() error { return s.cursor(func(sc *screen) { sc.move(-1) }) }
+func (s *Session) Left() error { return s.unlocked(func(sc *screen) { sc.move(-1) }) }
 
 // Right moves the cursor right, wrapping.
-func (s *Session) Right() error { return s.cursor(func(sc *screen) { sc.move(1) }) }
+func (s *Session) Right() error { return s.unlocked(func(sc *screen) { sc.move(1) }) }
 
 // SetCursor moves to a zero-based row and column.
 func (s *Session) SetCursor(row, col int) error {
 	return s.do(func(sc *screen) error { return sc.setCursor(row, col) })
 }
 
-// Reset unlocks the keyboard and leaves insert mode.
+// Insert toggles insert mode.
+func (s *Session) Insert() error { return s.unlocked(func(sc *screen) { sc.insert = !sc.insert }) }
+
+// Reset clears an operator or host error and leaves insert mode.
 func (s *Session) Reset() error {
+	return s.do(func(sc *screen) error { sc.reset(); return nil })
+}
+
+// attention sends an AID key with the data the outstanding read asks for.
+func (s *Session) attention(aid byte, check bool) error {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		return ErrClosed
 	}
-	s.keys, s.keyBytes = nil, 0
-	s.screen.lock, s.screen.insert = Unlocked, false
+	sc := s.term.screen
+	if sc.lock != Unlocked {
+		s.mu.Unlock()
+		return ErrLocked
+	}
+	if check && !sc.masked(aid) {
+		if err := sc.checkMandatory(); err != nil {
+			s.mu.Unlock()
+			s.changed()
+			return err
+		}
+	}
+	data := s.term.fieldData(s.term.read, aid)
+	sc.lock, sc.insert = LockSystem, false
+	s.term.read = 0
 	s.mu.Unlock()
 	s.changed()
-	return nil
-}
-
-// Insert toggles insert mode.
-func (s *Session) Insert() error { return s.cursor(func(sc *screen) { sc.insert = !sc.insert }) }
-
-// Newline moves to the first input position of a following line.
-func (s *Session) Newline() error { return s.cursor((*screen).newline) }
-
-func (s *Session) attention(aid byte) error {
-	return s.key(func(sc *screen) ([]byte, error) {
-		return sc.attention(aid)
-	}, 1)
+	return s.send(0, opPutGet, data)
 }
 
 // Enter sends the Enter key.
-func (s *Session) Enter() error { return s.attention(aidEnter) }
+func (s *Session) Enter() error { return s.attention(aidEnter, true) }
 
-// Clear erases the screen and tells the host.
-func (s *Session) Clear() error { return s.attention(aidClear) }
+// Clear sends the Clear key.
+func (s *Session) Clear() error { return s.attention(aidClear, false) }
 
-// PF sends program function key 1 to 24.
+// Help sends the Help key.
+func (s *Session) Help() error { return s.attention(aidHelp, false) }
+
+// Print sends the Print key.
+func (s *Session) Print() error { return s.attention(aidPrint, false) }
+
+// PageUp sends the Roll Down key.
+func (s *Session) PageUp() error { return s.attention(aidPageUp, true) }
+
+// PageDown sends the Roll Up key.
+func (s *Session) PageDown() error { return s.attention(aidPageDown, true) }
+
+// PF sends command function key 1 to 24.
 func (s *Session) PF(n int) error {
 	if n < 1 || n > len(pfAIDs) {
 		return ErrRange
 	}
-	return s.attention(pfAIDs[n-1])
+	return s.attention(pfAIDs[n-1], true)
 }
 
 // PA sends program attention key 1 to 3.
 func (s *Session) PA(n int) error {
-	if n < 1 || n > 3 {
+	if n < 1 || n > len(paAIDs) {
 		return ErrRange
 	}
-	return s.attention([3]byte{0x6c, 0x6e, 0x6b}[n-1])
+	return s.attention(paAIDs[n-1], false)
 }
 
-// Dup inserts a duplicate marker and moves to the next input field.
-func (s *Session) Dup() error { return s.do(func(sc *screen) error { return sc.special(0x1c, true) }) }
+// Attn sends the attention signal. It works while the keyboard is locked.
+func (s *Session) Attn() error { return s.send(flagAttention, opNone, nil) }
 
-// FieldMark inserts a field-mark character and advances the cursor.
-func (s *Session) FieldMark() error { return s.do(func(sc *screen) error { return sc.special(0x1e, false) }) }
-
-// CursorSelect selects the light-pen field at the cursor.
-func (s *Session) CursorSelect() error { return s.key((*screen).cursorSelect, 1) }
-
-// Attn sends an attention signal to the host. It works while the keyboard is
-// locked, to interrupt the host and (typically) restore the keyboard.
-func (s *Session) Attn() error {
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return ErrClosed
-	}
-	if s.tn5250e {
-		s.mu.Unlock()
-		return s.raw(tnIAC, tnIP)
-	}
-	s.mu.Unlock()
-	return s.raw(tnIAC, tnBRK)
-}
+// SysReq sends the system request signal. It works while the keyboard is locked.
+func (s *Session) SysReq() error { return s.send(flagSystemRequest, opNone, nil) }

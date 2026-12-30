@@ -1,206 +1,543 @@
 package kalium5250
 
 import (
-	"bytes"
+	"encoding/binary"
 	"errors"
+	"fmt"
+	"slices"
 )
 
-// 5250 commands (SNA codes).
+// Data stream commands, each preceded by ESC.
 const (
-	cmdWTD     = 0xf1 // Write to Display
-	cmdRIF     = 0xf4 // Read Input Fields
-	cmdClear   = 0xf6 // Clear Unit
-	cmdRestore = 0xf3 // Restore
+	esc = 0x04
+
+	cmdSaveScreen      = 0x02
+	cmdSavePartial     = 0x03
+	cmdWTD             = 0x11
+	cmdRestoreScreen   = 0x12
+	cmdRestorePartial  = 0x13
+	cmdClearUnitAlt    = 0x20
+	cmdWriteError      = 0x21
+	cmdWriteErrorWin   = 0x22
+	cmdRoll            = 0x23
+	cmdClearUnit       = 0x40
+	cmdReadInput       = 0x42
+	cmdClearFormat     = 0x50
+	cmdReadMDT         = 0x52
+	cmdReadScreen      = 0x62
+	cmdReadImmediate   = 0x72
+	cmdReadMDTAlt      = 0x82
+	cmdReadImmediateAl = 0x83
+	cmdWSF             = 0xf3
 )
 
-// Orders.
+// Write to Display orders.
 const (
-	orderSF  = 0x1d // Start Field
-	orderSBA = 0x11 // Set Buffer Address
-	orderIC  = 0x13 // Insert Cursor
-	orderEUA = 0x12 // Erase Unprotected to Address
-	orderRA  = 0x3c // Repeat to Address
-	orderPT  = 0x05 // Program Tab
+	orderSOH  = 0x01
+	orderRA   = 0x02
+	orderEA   = 0x03
+	orderTD   = 0x10
+	orderSBA  = 0x11
+	orderWEA  = 0x12
+	orderIC   = 0x13
+	orderMC   = 0x14
+	orderWDSF = 0x15
+	orderSF   = 0x1d
 )
 
-// AIDs.
+// Record opcodes.
 const (
-	aidNone   = 0x60
-	aidEnter  = 0x6c
-	aidClear  = 0x7d
-	aidSelect = 0x7e
+	opNone         = 0x00
+	opPutGet       = 0x03
+	opSaveScreen   = 0x04
+	opReadImmed    = 0x06
+	opReadScreen   = 0x08
+	opCancelInvite = 0x0a
+	opMessageOn    = 0x0b
+	opMessageOff   = 0x0c
 )
-
-var pfAIDs = [24]byte{0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0x7a, 0x7b, 0x7c,
-	0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0x4a, 0x4b, 0x4c}
 
 var errData = errors.New("kalium5250: invalid 5250 data stream")
 
-// apply executes one host record and returns the inbound data it asks for, if any.
-// Some servers concatenate multiple 5250 commands in one EOR-terminated record,
-// so we scan for known command bytes and process each one separately.
-// Unknown command bytes are still processed as WTD so their WCC/orders are applied.
-func (s *screen) apply(rec []byte) (reply []byte, err error) {
-	if len(rec) == 0 {
+// reply is an inbound record owed to the host.
+type reply struct {
+	opcode byte
+	data   []byte
+}
+
+// terminal is the host-driven state around the screen.
+type terminal struct {
+	*screen
+	read   byte // outstanding read command, 0 if none
+	saved  []saved
+	nextID byte
+	device string // for the query reply, e.g. "3179002"
+}
+
+type saved struct {
+	id     byte
+	screen screen
+	read   byte
+}
+
+type reader struct{ b []byte }
+
+func (r *reader) next(n int) ([]byte, error) {
+	if n < 0 || n > len(r.b) {
+		return nil, errData
+	}
+	b := r.b[:n]
+	r.b = r.b[n:]
+	return b, nil
+}
+
+func (r *reader) byte() (byte, error) {
+	b, err := r.next(1)
+	if err != nil {
+		return 0, err
+	}
+	return b[0], nil
+}
+
+// address reads a one-based row and column.
+func (r *reader) address(s *screen) (int, error) {
+	b, err := r.next(2)
+	if err != nil {
+		return 0, err
+	}
+	row, col := int(b[0]), int(b[1])
+	if row < 1 || row > s.rows || col < 1 || col > s.cols {
+		return 0, errData
+	}
+	return (row-1)*s.cols + col - 1, nil
+}
+
+// apply executes the commands of one host record.
+func (t *terminal) apply(opcode byte, data []byte) (replies []reply, err error) {
+	switch opcode {
+	case opMessageOn:
+		t.message = true
+	case opMessageOff:
+		t.message = false
+	case opCancelInvite:
+		t.read, t.lock = 0, LockSystem
+		replies = append(replies, reply{opcode: opCancelInvite})
+	}
+	r := &reader{data}
+	for len(r.b) > 0 {
+		h, err := r.next(2)
+		if err != nil || h[0] != esc {
+			return replies, errData
+		}
+		switch cmd := h[1]; cmd {
+		case cmdClearUnit:
+			t.resize(24, 80)
+			t.read, t.lock = 0, LockSystem
+		case cmdClearUnitAlt:
+			if _, err := r.byte(); err != nil {
+				return replies, err
+			}
+			t.resize(27, 132)
+			t.read, t.lock = 0, LockSystem
+		case cmdClearFormat:
+			t.clearFormat()
+		case cmdWTD:
+			if err := t.writeToDisplay(r); err != nil {
+				return replies, err
+			}
+		case cmdWriteError, cmdWriteErrorWin:
+			if cmd == cmdWriteErrorWin {
+				if _, err := r.next(2); err != nil {
+					return replies, err
+				}
+			}
+			if err := t.writeError(r); err != nil {
+				return replies, err
+			}
+		case cmdRoll:
+			p, err := r.next(3)
+			if err != nil {
+				return replies, err
+			}
+			t.roll(p[0], int(p[1]), int(p[2]))
+		case cmdReadInput, cmdReadMDT, cmdReadMDTAlt:
+			cc, err := r.next(2)
+			if err != nil {
+				return replies, err
+			}
+			t.clearFields(cc[0])
+			t.read = cmd
+			if t.lock == LockSystem {
+				t.lock = Unlocked
+			}
+			t.writeControl2(cc[1])
+		case cmdReadImmediate, cmdReadImmediateAl:
+			replies = append(replies, reply{opReadImmed, t.fieldData(cmd, 0)})
+		case cmdReadScreen:
+			replies = append(replies, reply{opReadScreen, slices.Clone(t.buf)})
+		case cmdSaveScreen, cmdSavePartial:
+			if cmd == cmdSavePartial {
+				if _, err := r.next(5); err != nil {
+					return replies, err
+				}
+			}
+			replies = append(replies, t.save())
+		case cmdRestoreScreen, cmdRestorePartial:
+			id, err := r.byte()
+			if err != nil {
+				return replies, err
+			}
+			t.restore(id)
+		case cmdWSF:
+			q, err := t.structuredField(r)
+			if err != nil {
+				return replies, err
+			}
+			replies = append(replies, q...)
+		default:
+			return replies, fmt.Errorf("%w: command %#02x", errData, cmd)
+		}
+	}
+	return replies, nil
+}
+
+func (t *terminal) save() reply {
+	// The host echoes this data back to restore, so a restore command and an ID
+	// are enough: the screen itself stays here.
+	t.nextID++
+	sc := *t.screen
+	sc.buf, sc.fields = slices.Clone(sc.buf), slices.Clone(sc.fields)
+	t.saved = append(t.saved, saved{t.nextID, sc, t.read})
+	if len(t.saved) > 32 {
+		t.saved = t.saved[1:]
+	}
+	return reply{opSaveScreen, []byte{esc, cmdRestoreScreen, t.nextID}}
+}
+
+func (t *terminal) restore(id byte) {
+	for i := len(t.saved) - 1; i >= 0; i-- {
+		if v := t.saved[i]; v.id == id {
+			message, alarms := t.message, t.alarms
+			*t.screen = v.screen
+			t.message, t.alarms, t.read = message, alarms, v.read
+			t.saved = t.saved[:i]
+			return
+		}
+	}
+}
+
+// structuredField answers the 5250 Query; other structured fields are ignored.
+func (t *terminal) structuredField(r *reader) ([]reply, error) {
+	l, err := r.next(2)
+	if err != nil {
+		return nil, err
+	}
+	b, err := r.next(int(binary.BigEndian.Uint16(l)) - 2)
+	if err != nil || len(b) < 2 {
+		return nil, errData
+	}
+	if b[0] != 0xd9 || b[1] != 0x70 {
 		return nil, nil
 	}
-	isCmd := func(b byte) bool {
-		return b == cmdWTD || b == cmdClear || b == cmdRIF || b == cmdRestore
+	q := make([]byte, 61)
+	copy(q, []byte{0, 0, 0x88, 0, 0x3a, 0xd9, 0x70, 0x80, 0x06, 0x00, 0x01, 0x01, 0x00})
+	q[29] = 0x01 // display
+	for i, c := range t.device {
+		q[30+i], _ = t.cp.EncodeRune(c)
 	}
-	i := 0
-	for i < len(rec) {
-		cmd := rec[i]
-		// Find the end of this command's data (next known command byte or end of record).
-		end := i + 1
-		for end < len(rec) && !isCmd(rec[end]) {
-			end++
-		}
-		data := rec[i+1 : end]
-		switch cmd {
-		case cmdWTD:
-			if err := s.write(data); err != nil {
-				return nil, err
-			}
-		case cmdClear:
-			s.eraseAll()
-			if err := s.write(data); err != nil {
-				return nil, err
-			}
-		case cmdRIF:
-			return s.readInputFields(), nil
-		case cmdRestore:
-			s.eraseAll()
-		default:
-			// Unknown command byte: still process WCC and orders that follow.
-			if err := s.write(data); err != nil {
-				return nil, err
-			}
-		}
-		i = end
-	}
-	return nil, nil
+	q[37] = 0x02                              // keyboard
+	copy(q[40:], []byte{0, 0x61, 0x50, 0x00}) // serial number
+	copy(q[44:], []byte{0xff, 0xff})          // maximum input fields
+	copy(q[49:], []byte{0x23, 0x31})          // row/column addressing, color
+	return []reply{{opNone, q}}, nil
 }
 
-// write executes the WCC and orders of a Write to Display command.
-func (s *screen) write(data []byte) error {
-	if len(data) == 0 {
-		return nil
+// clearFields applies the first write control character.
+func (t *terminal) clearFields(cc1 byte) {
+	mode := cc1 >> 5
+	if mode < 2 {
+		return
 	}
-	wcc := data[0]
-	if wcc&0x01 != 0 {
-		s.resetMDT(false)
+	t.lock = LockSystem
+	for i := range t.fields {
+		f := &t.fields[i]
+		null := mode == 5 || mode == 7 || (mode == 4 || mode == 6) && f.modified()
+		if null && f.input() {
+			clear(t.buf[f.start:f.end()])
+		}
+		if f.input() && mode != 4 || mode == 3 || mode == 7 {
+			f.ffw &^= ffwMDT
+		}
 	}
-	err := s.orders(data[1:])
-	if wcc&0x02 != 0 {
-		s.lock, s.aid = Unlocked, aidNone
-	}
-	return err
 }
 
-// orders processes the order stream of a Write to Display command.
-// Truncated or unknown orders are skipped gracefully.
-func (s *screen) orders(d []byte) error {
-	addr := s.cursor % len(s.buf)
-	i := 0
-	next := func(n int) []byte {
-		if len(d)-i < n {
-			return nil
-		}
-		i += n
-		return d[i-n : i]
+// writeControl2 applies the second write control character.
+func (t *terminal) writeControl2(cc2 byte) {
+	if cc2&0x02 != 0 {
+		t.message = false
 	}
-	address := func() (int, bool) {
-		b := next(2)
-		if b == nil {
-			return 0, false
-		}
-		p := int(b[0])<<8 | int(b[1])
-		return p, p < len(s.buf)
+	if cc2&0x01 != 0 {
+		t.message = true
 	}
-	put := func(c cell) {
-		s.buf[addr] = c
-		addr = s.inc(addr)
+	if cc2&0x04 != 0 {
+		t.alarms++
 	}
-	for i < len(d) {
-		b := d[i]
-		i++
-		switch b {
-		case orderSBA:
-			p, ok := address()
-			if !ok {
-				continue // truncated SBA: skip the order
-			}
-			addr = p
-		case orderIC:
-			s.cursor = addr
-		case orderSF:
-			a := next(1)
-			if a == nil {
-				continue // truncated SF: skip the order
-			}
-			s.formatted = true
-			put(cell{isFA: true, fa: a[0] | faAttribute})
-		case orderEUA:
-			stop, ok := address()
-			if !ok {
-				continue // truncated EUA: skip the order
-			}
-			s.eraseUnprotected(addr, stop)
-			addr = stop
-		case orderRA:
-			stop, ok := address()
-			if !ok {
-				continue // truncated RA: skip the order
-			}
-			first := next(1)
-			if first == nil {
-				continue // truncated RA data: skip the order
-			}
-			c := cell{ch: first[0]}
-			for {
-				put(c)
-				if addr == stop {
-					break
-				}
-			}
-		case orderPT:
-			if s.buf[addr].isFA && s.buf[addr].fa&faProtected == 0 {
-				addr = s.inc(addr)
-				break
-			}
-			target := 0
-			for p := addr; p < len(s.buf); p++ {
-				if s.buf[p].isFA && s.buf[p].fa&faProtected == 0 {
-					target = s.inc(p)
-					break
-				}
-			}
-			addr = target
-		default:
-			// Unknown order byte: treat as displayable character data.
-			put(cell{ch: b})
-		}
+	if cc2&0x08 != 0 && t.lock == LockSystem {
+		t.lock = Unlocked
 	}
+}
+
+func (t *terminal) writeToDisplay(r *reader) error {
+	cc, err := r.next(2)
+	if err != nil {
+		return err
+	}
+	t.clearFields(cc[0])
+	cursorSet, newFields, err := t.orders(r)
+	if err != nil {
+		return err
+	}
+	switch {
+	case cursorSet:
+	case newFields:
+		t.home()
+	}
+	t.writeControl2(cc[1])
 	return nil
 }
 
-// readInputFields builds the inbound data for the current AID.
-func (s *screen) readInputFields() []byte {
-	out := []byte{s.aid}
-	if s.aid == aidClear || s.aid == aidNone {
-		return out // short read
+// orders processes orders and characters up to the next command.
+func (t *terminal) orders(r *reader) (cursorSet, newFields bool, err error) {
+	s := t.screen
+	addr := 0
+	put := func(b byte) {
+		s.buf[addr] = b
+		addr = (addr + 1) % len(s.buf)
 	}
-	out = append(out, byte(s.cursor>>8), byte(s.cursor))
-	for n, p := 0, 0; n < len(s.buf); n, p = n+1, s.inc(p) {
-		c := s.buf[p]
-		if c.isFA {
+	for len(r.b) > 0 && r.b[0] != esc && err == nil {
+		b, _ := r.byte()
+		switch b {
+		case orderSBA:
+			addr, err = r.address(s)
+		case orderIC, orderMC:
+			var p int
+			if p, err = r.address(s); err == nil {
+				s.cursor, cursorSet = p, true
+			}
+		case orderRA:
+			var stop int
+			var c byte
+			if stop, err = r.address(s); err != nil {
+				break
+			}
+			if c, err = r.byte(); err != nil {
+				break
+			}
+			for n := 0; n < len(s.buf); n++ {
+				done := addr == stop
+				put(c)
+				if done {
+					break
+				}
+			}
+		case orderEA:
+			var stop int
+			var n byte
+			if stop, err = r.address(s); err != nil {
+				break
+			}
+			if n, err = r.byte(); err != nil {
+				break
+			}
+			if _, err = r.next(int(n) - 1); err != nil {
+				break
+			}
+			for i := 0; i < len(s.buf); i++ {
+				done := addr == stop
+				put(0)
+				if done {
+					break
+				}
+			}
+		case orderTD:
+			var l, data []byte
+			if l, err = r.next(2); err != nil {
+				break
+			}
+			if data, err = r.next(int(binary.BigEndian.Uint16(l))); err == nil {
+				for _, c := range data {
+					put(c)
+				}
+			}
+		case orderWEA:
+			_, err = r.next(2) // extended attributes are not advertised
+		case orderWDSF:
+			var l []byte
+			if l, err = r.next(2); err == nil { // enhanced 5250 constructs: skipped
+				_, err = r.next(int(binary.BigEndian.Uint16(l)) - 2)
+			}
+		case orderSOH:
+			var n byte
+			var h []byte
+			if n, err = r.byte(); err != nil {
+				break
+			}
+			if h, err = r.next(int(n)); err != nil {
+				break
+			}
+			s.clearFormat()
+			if len(h) >= 4 && h[3] >= 1 && int(h[3]) <= s.rows {
+				s.errorRow = int(h[3]) - 1
+			}
+			if len(h) >= 7 {
+				copy(s.pfMask[:], h[4:7])
+			}
+		case orderSF:
+			var attr byte
+			if addr, attr, err = t.startField(r, addr); err == nil && attr != 0 {
+				newFields = true
+			}
+		default:
+			put(b)
+		}
+	}
+	return cursorSet, newFields, err
+}
+
+// startField handles SF at addr and returns the address of the field's first
+// position. attr is zero for an output field, which has no format table entry.
+func (t *terminal) startField(r *reader, addr int) (next int, input byte, err error) {
+	s := t.screen
+	b, err := r.byte()
+	if err != nil {
+		return addr, 0, err
+	}
+	var ffw uint16
+	if b&0xe0 != 0x20 { // field format word, then field control words
+		low, err := r.byte()
+		if err != nil {
+			return addr, 0, err
+		}
+		ffw = uint16(b)<<8 | uint16(low)
+		for {
+			if b, err = r.byte(); err != nil {
+				return addr, 0, err
+			}
+			if b&0xe0 == 0x20 {
+				break
+			}
+			if _, err = r.byte(); err != nil {
+				return addr, 0, err
+			}
+		}
+	}
+	l, err := r.next(2)
+	if err != nil {
+		return addr, 0, err
+	}
+	length := int(binary.BigEndian.Uint16(l))
+	s.buf[addr] = b
+	start := (addr + 1) % len(s.buf)
+	if ffw == 0 {
+		return start, 0, nil
+	}
+	// shortcut: a field that wraps past the last position is truncated there.
+	length = min(length, len(s.buf)-start)
+	s.addField(field{start: start, length: length, ffw: ffw})
+	if end := start + length; end < len(s.buf) && s.buf[end] == 0 {
+		s.buf[end] = 0x20
+	}
+	return start, b, nil
+}
+
+// writeError shows a host message on the error line until Reset.
+func (t *terminal) writeError(r *reader) error {
+	s := t.screen
+	row := s.errorRow
+	if row < 0 {
+		row = s.rows - 1
+	}
+	if s.savedLine == nil {
+		s.errorAt = row * s.cols
+		s.savedLine = slices.Clone(s.buf[s.errorAt : s.errorAt+s.cols])
+	}
+	p := s.errorAt
+	for len(r.b) > 0 && r.b[0] != esc {
+		b, _ := r.byte()
+		if b == orderIC {
+			c, err := r.address(s)
+			if err != nil {
+				return err
+			}
+			s.cursor = c
 			continue
 		}
-		if c.ch != 0 && c.ch != 0x40 {
-			out = append(out, byte(p>>8), byte(p), c.ch)
+		if p < len(s.buf) {
+			s.buf[p] = b
+			p++
 		}
+	}
+	s.lock = LockHost
+	return nil
+}
+
+// roll moves the lines top..bottom (one-based) up, or down if ctl bit 0 is set.
+func (t *terminal) roll(ctl byte, top, bottom int) {
+	s := t.screen
+	n := int(ctl & 0x1f)
+	if top < 1 || bottom > s.rows || top > bottom || n > bottom-top {
+		return
+	}
+	region := s.buf[(top-1)*s.cols : bottom*s.cols]
+	if ctl&0x80 != 0 {
+		copy(region[n*s.cols:], region)
+	} else {
+		copy(region, region[n*s.cols:])
+	}
+}
+
+// fieldData builds the inbound data for a read command and AID key.
+func (t *terminal) fieldData(cmd, aid byte) []byte {
+	s := t.screen
+	out := []byte{byte(s.cursor/s.cols + 1), byte(s.cursor%s.cols + 1), aid}
+	if aid == aidClear || aid == aidHelp || aid == aidPrint || s.masked(aid) {
+		return out
+	}
+	fields := s.inputFields()
+	if !slices.ContainsFunc(fields, (*field).modified) {
+		return out
+	}
+	for _, f := range fields {
+		if cmd != cmdReadInput && cmd != cmdReadImmediate && !f.modified() {
+			continue
+		}
+		data := slices.Clone(s.buf[f.start:f.end()])
+		if f.ffw&ffwShift == shiftSignedNumeric && len(data) > 1 {
+			// The last position is the sign; a minus moves into the last digit.
+			sign := data[len(data)-1]
+			data = data[:len(data)-1]
+			if d := data[len(data)-1]; sign == 0x60 && d >= 0xf0 {
+				data[len(data)-1] = d&0x0f | 0xd0
+			}
+		}
+		if cmd != cmdReadInput && cmd != cmdReadImmediate {
+			out = append(out, orderSBA, byte(f.start/s.cols+1), byte(f.start%s.cols+1))
+			for len(data) > 0 && data[len(data)-1] == 0 {
+				data = data[:len(data)-1]
+			}
+		}
+		for i, c := range data { // embedded nulls read as blanks
+			if c == 0 {
+				data[i] = 0x40
+			}
+		}
+		out = append(out, data...)
 	}
 	return out
 }
 
-var _ = bytes.MinRead // reserved
+// masked reports whether the host asked for no field data with this command key.
+func (s *screen) masked(aid byte) bool {
+	n := slices.Index(pfAIDs[:], aid)
+	return n >= 0 && s.pfMask[2-n/8]&(1<<(n%8)) != 0
+}

@@ -1,0 +1,14 @@
+# Binaries
+/k5250
+
+# Go
+*.exe
+test.bin
+
+# IDE
+.idea/
+.vscode/
+
+# Graphify output
+graphify-out/
+raw/

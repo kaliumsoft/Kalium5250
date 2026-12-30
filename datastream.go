@@ -7,9 +7,9 @@ import (
 
 // 5250 commands (SNA codes).
 const (
-	cmdWTD    = 0xf1 // Write to Display
-	cmdRIF    = 0xf4 // Read Input Fields
-	cmdClear  = 0xf6 // Clear Unit
+	cmdWTD     = 0xf1 // Write to Display
+	cmdRIF     = 0xf4 // Read Input Fields
+	cmdClear   = 0xf6 // Clear Unit
 	cmdRestore = 0xf3 // Restore
 )
 
@@ -37,6 +37,8 @@ var pfAIDs = [24]byte{0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0x7a
 var errData = errors.New("kalium5250: invalid 5250 data stream")
 
 // apply executes one host record and returns the inbound data it asks for, if any.
+// Unknown commands are skipped gracefully so an unrecognized record doesn't
+// discard the whole session.
 func (s *screen) apply(rec []byte) (reply []byte, err error) {
 	if len(rec) == 0 {
 		return nil, nil
@@ -54,7 +56,8 @@ func (s *screen) apply(rec []byte) (reply []byte, err error) {
 		s.eraseAll()
 		return nil, nil
 	default:
-		return nil, errData
+		// Unknown 5250 command: skip it rather than failing the session.
+		return nil, nil
 	}
 }
 
@@ -75,6 +78,7 @@ func (s *screen) write(data []byte) error {
 }
 
 // orders processes the order stream of a Write to Display command.
+// Truncated or unknown orders are skipped gracefully.
 func (s *screen) orders(d []byte) error {
 	addr := s.cursor % len(s.buf)
 	i := 0
@@ -104,7 +108,7 @@ func (s *screen) orders(d []byte) error {
 		case orderSBA:
 			p, ok := address()
 			if !ok {
-				return errData
+				continue // truncated SBA: skip the order
 			}
 			addr = p
 		case orderIC:
@@ -112,22 +116,25 @@ func (s *screen) orders(d []byte) error {
 		case orderSF:
 			a := next(1)
 			if a == nil {
-				return errData
+				continue // truncated SF: skip the order
 			}
 			s.formatted = true
 			put(cell{isFA: true, fa: a[0] | faAttribute})
 		case orderEUA:
 			stop, ok := address()
 			if !ok {
-				return errData
+				continue // truncated EUA: skip the order
 			}
 			s.eraseUnprotected(addr, stop)
 			addr = stop
 		case orderRA:
 			stop, ok := address()
+			if !ok {
+				continue // truncated RA: skip the order
+			}
 			first := next(1)
-			if !ok || first == nil {
-				return errData
+			if first == nil {
+				continue // truncated RA data: skip the order
 			}
 			c := cell{ch: first[0]}
 			for {
@@ -150,6 +157,7 @@ func (s *screen) orders(d []byte) error {
 			}
 			addr = target
 		default:
+			// Unknown order byte: treat as displayable character data.
 			put(cell{ch: b})
 		}
 	}

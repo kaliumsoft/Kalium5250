@@ -361,3 +361,19 @@ func (s *Session) FieldMark() error { return s.do(func(sc *screen) error { retur
 
 // CursorSelect selects the light-pen field at the cursor.
 func (s *Session) CursorSelect() error { return s.key((*screen).cursorSelect, 1) }
+
+// Attn sends an attention signal to the host. It works while the keyboard is
+// locked, to interrupt the host and (typically) restore the keyboard.
+func (s *Session) Attn() error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return ErrClosed
+	}
+	if s.tn5250e {
+		s.mu.Unlock()
+		return s.raw(tnIAC, tnIP)
+	}
+	s.mu.Unlock()
+	return s.raw(tnIAC, tnBRK)
+}

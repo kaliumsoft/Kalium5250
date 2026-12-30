@@ -37,6 +37,13 @@ const (
 
 const writeTimeout = 30 * time.Second
 
+// codePages is the CODEPAGE and CHARSET announced for each code page.
+var codePages = map[*charmap.Charmap][2]string{
+	charmap.CodePage037:  {"37", "697"},
+	charmap.CodePage1047: {"1047", "697"},
+	charmap.CodePage1140: {"1140", "695"},
+}
+
 var errTooLong = errors.New("kalium5250: host data exceeds size limit")
 
 // read is the reader goroutine.
@@ -171,10 +178,11 @@ func (s *Session) sub(b []byte) error {
 			out = append(out, envVALUE)
 			out = append(out, s.device...)
 		}
-		if s.term.cp == charmap.CodePage037 {
+		if id, ok := codePages[s.term.cp]; ok {
 			// Without these the host assumes its own code page, and
 			// characters such as ! and @ in passwords arrive changed.
-			for _, v := range [][2]string{{"KBDTYPE", "USB"}, {"CODEPAGE", "37"}, {"CHARSET", "697"}} {
+			// RFC 4777 ties CODEPAGE and CHARSET to a KBDTYPE.
+			for _, v := range [][2]string{{"KBDTYPE", "USB"}, {"CODEPAGE", id[0]}, {"CHARSET", id[1]}} {
 				out = append(out, envUSERVAR)
 				out = append(out, v[0]...)
 				out = append(out, envVALUE)

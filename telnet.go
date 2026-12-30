@@ -413,7 +413,9 @@ func (s *Session) record(rec []byte) error {
 		}
 	}
 	if reply != nil {
-		if err := s.sendData([]byte{0, 0, 0}, reply); err != nil {
+		// wmu is already held by record(); use sendLocked directly to avoid
+		// a self-deadlock (send() would re-acquire wmu).
+		if err := s.sendLocked([]byte{0, 0, 0}, reply); err != nil {
 			return err
 		}
 	}

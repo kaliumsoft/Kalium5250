@@ -184,8 +184,12 @@ func draw(out io.Writer, sc kalium5250.Screen, rows, cols int) {
 	last := ""
 	for i, c := range sc.Cells {
 		row, col := i/sc.Cols, i%sc.Cols
-		if row >= height || col >= width {
+		// A wide character covers its trailing cell.
+		if row >= height || col >= width || c.DBCS == kalium5250.DBCSTrail {
 			continue
+		}
+		if c.DBCS == kalium5250.DBCSLead && col+1 >= width {
+			c.Rune = ' '
 		}
 		if i > 0 && col == 0 {
 			// Erasing after the last column would erase that column too.
@@ -244,6 +248,8 @@ func draw(out io.Writer, sc kalium5250.Screen, rows, cols int) {
 func run() error {
 	model := flag.Int("model", 0, "0 (24x80) or 1 (27x132)")
 	device := flag.String("device", "", "virtual device name")
+	ccsid := flag.Int("ccsid", 0, "DBCS code page, such as 939 or 935")
+	enhanced := flag.Bool("enhanced", false, "use the enhanced (GUI) interface")
 	useTLS := flag.Bool("tls", false, "connect with TLS (certificates are verified)")
 	debug := flag.Bool("debug", false, "log negotiation and host records to stderr; redirect it to a file")
 	flag.Usage = func() {
@@ -255,7 +261,8 @@ func run() error {
 		flag.Usage()
 		os.Exit(2)
 	}
-	cfg := kalium5250.Config{Address: flag.Arg(0), Model: *model, DeviceName: *device, Debug: *debug}
+	cfg := kalium5250.Config{Address: flag.Arg(0), Model: *model, DeviceName: *device, Debug: *debug,
+		CCSID: *ccsid, Enhanced: *enhanced}
 	if *useTLS {
 		cfg.TLS = &tls.Config{MinVersion: tls.VersionTLS12}
 	}

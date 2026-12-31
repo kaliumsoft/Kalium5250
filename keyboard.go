@@ -14,6 +14,8 @@ const (
 	aidPageDown = 0xf5
 	aidPrint    = 0xf6
 	aidClear    = 0xbd
+	aidLeft     = 0xd9
+	aidRight    = 0xda
 )
 
 var pfAIDs = [24]byte{0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c,
@@ -53,6 +55,15 @@ func allowed(ffw uint16, r rune) bool {
 func (s *screen) enterText(text string) error {
 	s.autoEnter = false
 	for _, r := range text {
+		if sel, i := s.choiceAt(s.cursor); sel != nil && s.lock == Unlocked {
+			if err := s.selectionKey(sel, i, r); err != nil {
+				return err
+			}
+			if s.autoEnter {
+				break
+			}
+			continue
+		}
 		f, err := s.editable()
 		if err != nil {
 			return err
@@ -64,11 +75,20 @@ func (s *screen) enterText(text string) error {
 		if f.ffw&ffwMonocase != 0 {
 			r = unicode.ToUpper(r)
 		}
-		b, ok := s.cp.EncodeRune(r)
-		if !ok || b < 0x40 {
-			return ErrUnmappable
+		if s.page != nil {
+			code, ok := s.page.encode[r]
+			if !ok || code < 0x40 {
+				return ErrUnmappable
+			}
+			err = s.putCode(f, code)
+		} else {
+			b, ok := s.cp.EncodeRune(r)
+			if !ok || b < 0x40 {
+				return ErrUnmappable
+			}
+			err = s.put(f, b)
 		}
-		if err := s.put(f, b); err != nil {
+		if err != nil {
 			return err
 		}
 		if s.autoEnter {
@@ -100,16 +120,62 @@ func (s *screen) put(f *field, b byte) error {
 	f.unexited = f.needsExit() && s.cursor+1 < end
 	if s.cursor+1 < end {
 		s.cursor++
+	} else if next := s.segment(f); next != nil {
+		s.cursor = next.start
 	} else {
 		s.tab()
 	}
 	return nil
 }
 
+// segment returns the segment that follows f in a continued field, or nil.
+func (s *screen) segment(f *field) *field {
+	if f.cont != contFirst && f.cont != contMiddle {
+		return nil
+	}
+	for i := range s.fields {
+		if g := &s.fields[i]; g.start > f.start && g.input() && (g.cont == contLast || g.cont == contMiddle) {
+			return g
+		}
+	}
+	return nil
+}
+
+// eraseSegments nulls the rest of a continued field.
+func (s *screen) eraseSegments(f *field) {
+	for g := s.segment(f); g != nil; g = s.segment(g) {
+		clear(s.buf[g.start:g.end()])
+		g.ffw |= ffwMDT
+	}
+}
+
+// wideEdit reports whether editing f has to respect double-byte characters.
+func (s *screen) wideEdit(f *field) bool { return f.dbcs == dbcsOpen || s.doubleMode(f) }
+
+// onChoice returns the selection field under the cursor if keys can act on it.
+func (s *screen) onChoice() (*selection, int) {
+	if s.lock != Unlocked {
+		return nil, -1
+	}
+	return s.choiceAt(s.cursor)
+}
+
+// delete sets autoEnter when deselecting a choice sends Enter.
 func (s *screen) delete() error {
+	s.autoEnter = false
+	if f, i := s.onChoice(); f != nil {
+		if f.choices[i].state == choiceSelected {
+			s.set(f, i, false)
+		}
+		return nil
+	}
 	f, err := s.editable()
 	if err != nil {
 		return err
+	}
+	if s.wideEdit(f) {
+		s.deleteDBCS(f)
+		return nil
 	}
 	if end := f.typingEnd(); s.cursor < end {
 		copy(s.buf[s.cursor:end], s.buf[s.cursor+1:end])
@@ -125,6 +191,10 @@ func (s *screen) backspace() error {
 	if err != nil {
 		return err
 	}
+	if s.wideEdit(f) {
+		s.backspaceDBCS(f)
+		return nil
+	}
 	if s.cursor == f.start {
 		return nil
 	}
@@ -137,7 +207,12 @@ func (s *screen) eraseEOF() error {
 	if err != nil {
 		return err
 	}
+	if s.wideEdit(f) {
+		s.eraseDBCS(f)
+		return nil
+	}
 	clear(s.buf[s.cursor:f.end()])
+	s.eraseSegments(f)
 	f.ffw |= ffwMDT
 	f.unexited = f.needsExit()
 	return nil
@@ -146,6 +221,10 @@ func (s *screen) eraseEOF() error {
 // fieldExit erases from the cursor, right-adjusts as the field asks, sets the
 // sign of a signed field and moves to the next field.
 func (s *screen) fieldExit(minus bool) error {
+	if f, _ := s.onChoice(); f != nil {
+		s.tab()
+		return nil
+	}
 	f, err := s.editable()
 	if err != nil {
 		return err
@@ -154,6 +233,10 @@ func (s *screen) fieldExit(minus bool) error {
 	if minus && !signed && f.ffw&ffwShift != shiftNumericOnly {
 		s.lock = LockNumeric
 		return ErrNumeric
+	}
+	if s.wideEdit(f) && !minus {
+		s.exitDBCS(f)
+		return nil
 	}
 	n := s.cursor - f.start // characters entered
 	data := s.buf[f.start:f.end()]
@@ -169,6 +252,7 @@ func (s *screen) fieldExit(minus bool) error {
 		return ErrNumeric
 	}
 	clear(data[n:])
+	s.eraseSegments(f)
 	adjust := f.ffw & ffwAdjust
 	last := n - 1 // position of the last character once adjusted
 	if signed || adjust == adjustZero || adjust == adjustBlank {
@@ -205,7 +289,16 @@ func (s *screen) dup() error {
 		s.lock = LockProtected
 		return ErrProtected
 	}
-	for p := s.cursor; p < f.end(); p++ {
+	from, to := s.cursor, f.end()
+	switch {
+	case s.doubleMode(f):
+		_, to = s.aligned(f)
+		from = s.cursor
+	case f.dbcs == dbcsOpen && s.cursor != f.start:
+		s.lock = LockProtected
+		return ErrProtected
+	}
+	for p := from; p < to; p++ {
 		s.buf[p] = 0x1c
 	}
 	f.ffw |= ffwMDT
@@ -216,18 +309,34 @@ func (s *screen) dup() error {
 
 func (s *screen) eraseInput() {
 	for _, f := range s.inputFields() {
-		clear(s.buf[f.start:f.end()])
+		s.clearField(f)
 		f.ffw &^= ffwMDT
 		f.unexited = false
+	}
+	for i := range s.selections {
+		if f := &s.selections[i]; f.mdt {
+			for j := range f.choices {
+				if f.choices[j].state == choiceSelected {
+					f.choices[j].state = choiceAvailable
+				}
+			}
+			s.drawSelection(f)
+		}
 	}
 	s.home()
 }
 
 func (s *screen) tab() {
 	in := s.inputFields()
-	for _, f := range in {
-		if f.start > s.cursor {
-			s.cursor = f.start
+	if f := s.fieldAt(s.cursor); f != nil && f.next > 0 && int(f.next) <= len(in) {
+		s.cursor = s.entry(in[f.next-1])
+		return
+	}
+	stops := s.stops()
+	ref := s.reference(stops)
+	for _, t := range stops {
+		if t.at > ref {
+			s.cursor = t.land
 			return
 		}
 	}
@@ -236,23 +345,36 @@ func (s *screen) tab() {
 
 func (s *screen) backTab() {
 	in := s.inputFields()
-	for _, f := range slices.Backward(in) {
-		if f.start < s.cursor {
-			s.cursor = f.start
+	if f := s.fieldAt(s.cursor); f != nil && s.cursor == s.entry(f) {
+		for _, g := range in { // cursor progression, backwards
+			if n := int(g.next); n > 0 && n <= len(in) && in[n-1] == f {
+				s.cursor = s.entry(g)
+				return
+			}
+		}
+	}
+	stops := s.stops()
+	ref := s.cursor
+	if f, _ := s.choiceAt(s.cursor); f != nil {
+		ref = f.first()
+	}
+	for _, t := range slices.Backward(stops) {
+		if t.land < ref {
+			s.cursor = t.land
 			return
 		}
 	}
-	if len(in) > 0 {
-		s.cursor = in[len(in)-1].start
+	if len(stops) > 0 {
+		s.cursor = stops[len(stops)-1].land
 	}
 }
 
 // newline moves to the first input position on or after the next line.
 func (s *screen) newline() {
 	p := (s.cursor/s.cols + 1) % s.rows * s.cols
-	for _, f := range s.inputFields() {
-		if f.end() > p {
-			s.cursor = max(p, f.start)
+	for _, t := range s.stops() {
+		if t.end > p {
+			s.cursor = max(p, t.land)
 			return
 		}
 	}
@@ -267,7 +389,18 @@ func (s *screen) setCursor(row, col int) error {
 	if row < 0 || row >= s.rows || col < 0 || col >= s.cols {
 		return ErrRange
 	}
+	w, from := s.restriction(), s.cursor
 	s.cursor = row*s.cols + col
+	if w != nil && s.restriction() != w {
+		s.cursor = from
+		return ErrRange
+	}
+	if p := s.pairs(); p != nil && p[s.cursor] == DBCSTrail {
+		s.cursor--
+	}
+	if f, i := s.choiceAt(s.cursor); f != nil {
+		s.cursor = f.choices[i].at
+	}
 	return nil
 }
 
@@ -294,7 +427,12 @@ func (s *screen) checkFields() error {
 		}
 		missing := f.ffw&ffwMandatoryEnter != 0 && !f.modified()
 		if f.ffw&ffwAdjust == adjustMandatory && f.modified() {
-			missing = slices.Contains(s.buf[f.start:f.end()], 0)
+			data := s.buf[f.start:f.end()]
+			if s.doubleMode(f) {
+				lo, hi := f.region()
+				data = s.buf[lo:hi]
+			}
+			missing = slices.Contains(data, 0)
 		}
 		if missing {
 			s.cursor, s.lock = f.start, LockMandatory

@@ -169,6 +169,7 @@ func (t *terminal) apply(opcode byte, data []byte) (replies []reply, err error) 
 			t.read = cmd
 			if t.lock == LockSystem {
 				t.lock = Unlocked
+				t.unlockSelections()
 			}
 			t.writeControl2(cc[1])
 		case cmdReadImmediate, cmdReadImmediateAl:
@@ -206,7 +207,8 @@ func (t *terminal) save() reply {
 	// are enough: the screen itself stays here.
 	t.nextID++
 	sc := *t.screen
-	sc.buf, sc.fields = slices.Clone(sc.buf), slices.Clone(sc.fields)
+	sc.buf, sc.fields, sc.ext = slices.Clone(sc.buf), slices.Clone(sc.fields), slices.Clone(sc.ext)
+	sc.cloneGUI()
 	t.saved = append(t.saved, saved{t.nextID, sc, t.read})
 	if len(t.saved) > 32 {
 		t.saved = t.saved[1:]
@@ -249,6 +251,13 @@ func (t *terminal) structuredField(r *reader) ([]reply, error) {
 	copy(q[40:], []byte{0, 0x61, 0x50, 0x00}) // serial number
 	copy(q[44:], []byte{0xff, 0xff})          // maximum input fields
 	copy(q[49:], []byte{0x23, 0x31})          // row/column addressing, color
+	if t.page != nil {
+		q[52] = 0x40 // ideographic, with extended ideographic attributes
+	}
+	if t.enhanced {
+		q[53] = 0x02 // enhanced user interface level 1
+		q[54] = 0x08 // level 3: window footers and title alignment
+	}
 	return []reply{{opNone, q}}, nil
 }
 
@@ -263,11 +272,19 @@ func (t *terminal) clearFields(cc1 byte) {
 		f := &t.fields[i]
 		null := mode == 5 || mode == 7 || (mode == 4 || mode == 6) && f.modified()
 		if null && f.input() {
-			clear(t.buf[f.start:f.end()])
+			t.clearField(f)
 		}
 		if f.input() && mode != 4 || mode == 3 || mode == 7 {
 			f.ffw &^= ffwMDT
 			f.unexited = false
+		}
+	}
+	if mode != 4 {
+		for i := range t.selections {
+			t.selections[i].mdt = false
+		}
+		for i := range t.bars {
+			t.bars[i].mdt = false
 		}
 	}
 }
@@ -285,6 +302,7 @@ func (t *terminal) writeControl2(cc2 byte) {
 	}
 	if cc2&0x08 != 0 && t.lock == LockSystem {
 		t.lock = Unlocked
+		t.unlockSelections()
 	}
 }
 
@@ -355,6 +373,9 @@ func (t *terminal) orders(r *reader) (cursorSet, newFields bool, err error) {
 			}
 			for i := 0; i < len(s.buf); i++ {
 				done := addr == stop
+				if s.ext != nil {
+					s.ext[addr] = 0
+				}
 				put(0)
 				if done {
 					break
@@ -371,11 +392,24 @@ func (t *terminal) orders(r *reader) (cursorSet, newFields bool, err error) {
 				}
 			}
 		case orderWEA:
-			_, err = r.next(2) // extended attributes are not advertised
+			var a []byte
+			// Only the ideographic attributes of a DBCS session are advertised.
+			if a, err = r.next(2); err == nil && s.page != nil && a[0] == 0x05 && (a[1] == 0x80 || a[1] == 0x81) {
+				if s.ext == nil {
+					s.ext = make([]byte, len(s.buf))
+				}
+				s.ext[addr] = a[1]
+			}
 		case orderWDSF:
 			var l []byte
-			if l, err = r.next(2); err == nil { // enhanced 5250 constructs: skipped
-				_, err = r.next(int(binary.BigEndian.Uint16(l)) - 2)
+			if l, err = r.next(2); err != nil {
+				break
+			}
+			var data []byte
+			if data, err = r.next(int(binary.BigEndian.Uint16(l)) - 2); err == nil && s.enhanced {
+				var input bool
+				input, err = s.structuredOrder(data, addr)
+				newFields = newFields || input
 			}
 		case orderSOH:
 			var n byte
@@ -414,6 +448,7 @@ func (t *terminal) startField(r *reader, addr int) (next int, input byte, err er
 		return addr, 0, err
 	}
 	var ffw uint16
+	var f field
 	if b&0xe0 != 0x20 { // field format word, then field control words
 		low, err := r.byte()
 		if err != nil {
@@ -427,9 +462,11 @@ func (t *terminal) startField(r *reader, addr int) (next int, input byte, err er
 			if b&0xe0 == 0x20 {
 				break
 			}
-			if _, err = r.byte(); err != nil {
+			low, err := r.byte()
+			if err != nil {
 				return addr, 0, err
 			}
+			t.controlWord(&f, ffw, b, low)
 		}
 	}
 	l, err := r.next(2)
@@ -444,11 +481,49 @@ func (t *terminal) startField(r *reader, addr int) (next int, input byte, err er
 	}
 	// shortcut: a field that wraps past the last position is truncated there.
 	length = min(length, len(s.buf)-start)
-	s.addField(field{start: start, length: length, ffw: ffw})
+	if (f.dbcs == dbcsOnly || f.dbcs == dbcsEither) && length < 4 || f.dbcs == dbcsPure && length < 2 {
+		f.dbcs = dbcsNone
+	}
+	f.start, f.length, f.ffw = start, length, ffw
+	s.addField(f)
+	if added := s.fieldAt(start); added != nil && added.dbcs == dbcsOnly {
+		s.buf[start], s.buf[start+length-1] = shiftOut, shiftIn
+	}
 	if end := start + length; end < len(s.buf) && s.buf[end] == 0 {
 		s.buf[end] = 0x20
 	}
 	return start, b, nil
+}
+
+// Continued field segments.
+const (
+	contFirst  = 1
+	contLast   = 2
+	contMiddle = 3
+)
+
+// controlWord applies a field control word. The first of each type counts.
+func (t *terminal) controlWord(f *field, ffw uint16, high, low byte) {
+	switch {
+	case high == 0x82 && t.page != nil && ffw&ffwShift == 0 && f.dbcs == dbcsNone:
+		switch low >> 5 {
+		case 0:
+			f.dbcs = dbcsOnly
+		case 1:
+			f.dbcs = dbcsPure
+		case 2:
+			f.dbcs = dbcsEither
+		case 4, 6:
+			f.dbcs = dbcsOpen
+		}
+	case !t.enhanced:
+	case high == 0x86 && low >= contFirst && low <= contMiddle && f.cont == 0:
+		f.cont = low
+	case high == 0x88 && f.next == 0:
+		f.next = low
+	case high == 0x89 && isAttr(low) && f.highlight == 0:
+		f.highlight = low
+	}
 }
 
 // writeError shows a host message on the error line until Reset.
@@ -504,31 +579,63 @@ func (t *terminal) fieldData(cmd, aid byte) []byte {
 	if aid == aidClear || aid == aidHelp || aid == aidPrint || s.masked(aid) {
 		return out
 	}
-	fields := s.inputFields()
-	if !slices.ContainsFunc(fields, (*field).modified) {
-		return out
+	all := cmd == cmdReadInput || cmd == cmdReadImmediate
+	// Every input construct, by starting address.
+	type item struct {
+		start    int
+		modified bool
+		data     []byte
+		entry    bool
 	}
-	for _, f := range fields {
-		if cmd != cmdReadInput && cmd != cmdReadImmediate && !f.modified() {
-			continue
-		}
-		data := slices.Clone(s.buf[f.start:f.end()])
-		if f.ffw&ffwShift == shiftSignedNumeric && len(data) > 1 {
+	var items []item
+	fields := s.inputFields()
+	for i := 0; i < len(fields); i++ {
+		f := fields[i]
+		v := item{start: f.start, modified: f.modified(), data: slices.Clone(s.buf[f.start:f.end()]), entry: true}
+		if f.ffw&ffwShift == shiftSignedNumeric && len(v.data) > 1 {
 			// The last position is the sign; a minus moves into the last digit.
-			sign := data[len(data)-1]
-			data = data[:len(data)-1]
-			if d := data[len(data)-1]; sign == 0x60 && d >= 0xf0 {
-				data[len(data)-1] = d&0x0f | 0xd0
+			sign := v.data[len(v.data)-1]
+			v.data = v.data[:len(v.data)-1]
+			if d := v.data[len(v.data)-1]; sign == 0x60 && d >= 0xf0 {
+				v.data[len(v.data)-1] = d&0x0f | 0xd0
 			}
 		}
-		if cmd != cmdReadInput && cmd != cmdReadImmediate {
-			out = append(out, orderSBA, byte(f.start/s.cols+1), byte(f.start%s.cols+1))
-			for len(data) > 0 && data[len(data)-1] == 0 {
+		// The segments of a continued field are read as one field.
+		// shortcut: a segment continues in the next continued one on the
+		// screen; interleaved continued fields would need the host's order.
+		for last := f; (last.cont == contFirst || last.cont == contMiddle) && i+1 < len(fields) &&
+			(fields[i+1].cont == contLast || fields[i+1].cont == contMiddle); {
+			i++
+			last = fields[i]
+			v.data = append(v.data, s.buf[last.start:last.end()]...)
+			v.modified = v.modified || last.modified()
+		}
+		items = append(items, v)
+	}
+	for i := range s.selections {
+		f := &s.selections[i]
+		items = append(items, item{start: f.addr + 1, modified: f.mdt, data: f.inbound()})
+	}
+	for _, b := range s.bars {
+		items = append(items, item{start: b.addr, modified: b.mdt, data: make([]byte, 4)})
+	}
+	if !slices.ContainsFunc(items, func(v item) bool { return v.modified }) {
+		return out
+	}
+	slices.SortStableFunc(items, func(a, b item) int { return a.start - b.start })
+	for _, v := range items {
+		if !all && !v.modified {
+			continue
+		}
+		data := v.data
+		if !all {
+			out = append(out, orderSBA, byte(v.start/s.cols+1), byte(v.start%s.cols+1))
+			for v.entry && len(data) > 0 && data[len(data)-1] == 0 {
 				data = data[:len(data)-1]
 			}
 		}
 		for i, c := range data { // embedded nulls read as blanks
-			if c == 0 {
+			if c == 0 && v.entry {
 				data[i] = 0x40
 			}
 		}

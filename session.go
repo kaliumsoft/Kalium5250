@@ -20,8 +20,15 @@ type Config struct {
 	// supplies the TLS server name.
 	Address string
 	// TLS enables TLS. Certificates are verified unless the caller's config
-	// says otherwise.
+	// says otherwise. With StartTLS, it configures the upgrade instead.
 	TLS *tls.Config
+	// StartTLS requires a Telnet STARTTLS upgrade (option 46). Dial fails if
+	// the host does not offer it or the handshake fails; the session never
+	// continues in plaintext.
+	StartTLS bool
+	// Printer selects a printer session instead of a display. Model is then
+	// ignored.
+	Printer *PrinterConfig
 	// Model is the 5250 model: 0 (24x80, the default) or 1 (also 27x132).
 	Model int
 	// DeviceName optionally requests a specific virtual device.
@@ -30,6 +37,14 @@ type Config struct {
 	TerminalType string
 	// CodePage is the host EBCDIC code page. The default is charmap.CodePage037.
 	CodePage *charmap.Charmap
+	// CCSID selects a mixed (DBCS) code page instead of CodePage: 930 or 5026,
+	// 939 or 5035, 1399 (Japanese), 933 or 1364 (Korean), 935 or 1388
+	// (Simplified Chinese), or 937 (Traditional Chinese). A display is then a
+	// 24x80 IBM-5555-C01 unless TerminalType says otherwise.
+	CCSID int
+	// Enhanced advertises the enhanced (GUI) 5250 interface: the host may then
+	// send windows, selection fields and scroll bars, reported in Screen.
+	Enhanced bool
 	// Conn is an already-open connection to use. Dial takes ownership of it.
 	Conn net.Conn
 	// Debug logs negotiation and host records to stderr.
@@ -52,6 +67,13 @@ type Session struct {
 	debug     bool
 
 	terminalType, device string
+	printer              *printerState // nil for a display
+	dbcs                 *ccsid        // nil for a single-byte session
+
+	// STARTTLS state, set by Dial and then owned by the reader goroutine.
+	startTLS, secure bool
+	tlsConfig        *tls.Config
+	tlsContext       context.Context
 
 	wmu sync.Mutex // serializes writes to conn
 
@@ -69,7 +91,8 @@ func validName(s string, max int) bool {
 	return len(s) <= max && strings.Trim(s, nameChars) == ""
 }
 
-// Dial connects and waits for the first screen record. ctx bounds only Dial.
+// Dial connects and waits for the first screen record, or for a printer
+// session the startup response (a refusal is a *StartupError). ctx bounds only Dial.
 func Dial(ctx context.Context, cfg Config) (*Session, error) {
 	conn := cfg.Conn
 	fail := func(err error) (*Session, error) {
@@ -80,6 +103,19 @@ func Dial(ctx context.Context, cfg Config) (*Session, error) {
 			err = ctx.Err()
 		}
 		return nil, err
+	}
+	var mixedCode *ccsid
+	if cfg.CCSID != 0 {
+		c, ok := ccsids[cfg.CCSID]
+		switch {
+		case !ok:
+			return fail(fmt.Errorf("kalium5250: unsupported CCSID %d", cfg.CCSID))
+		case cfg.CodePage != nil:
+			return fail(errors.New("kalium5250: set CCSID or CodePage, not both"))
+		case cfg.Model != 0 && cfg.TerminalType == "" && cfg.Printer == nil:
+			return fail(errors.New("kalium5250: a DBCS display is model 0"))
+		}
+		mixedCode = &c
 	}
 	if cfg.CodePage == nil {
 		cfg.CodePage = charmap.CodePage037
@@ -93,6 +129,14 @@ func Dial(ctx context.Context, cfg Config) (*Session, error) {
 	if !validName(cfg.TerminalType, 40) {
 		return fail(errors.New("kalium5250: invalid terminal type"))
 	}
+	if p := cfg.Printer; p != nil {
+		if p.Output == nil {
+			return fail(errors.New("kalium5250: printer output is required"))
+		}
+		if !validValue(p.Font) || !validValue(p.Transform) {
+			return fail(errors.New("kalium5250: invalid printer font or transform"))
+		}
+	}
 	if conn == nil {
 		var d net.Dialer
 		c, err := d.DialContext(ctx, "tcp", cfg.Address)
@@ -101,18 +145,24 @@ func Dial(ctx context.Context, cfg Config) (*Session, error) {
 		}
 		conn = c
 	}
-	if cfg.TLS != nil {
-		tc := cfg.TLS.Clone()
+	var tc *tls.Config
+	if cfg.TLS != nil || cfg.StartTLS {
+		tc = &tls.Config{}
+		if cfg.TLS != nil {
+			tc = cfg.TLS.Clone()
+		}
 		if tc.ServerName == "" {
 			if host, _, err := net.SplitHostPort(cfg.Address); err == nil {
 				tc.ServerName = host
 			}
 		}
-		t := tls.Client(conn, tc)
-		if err := t.HandshakeContext(ctx); err != nil {
-			return fail(err)
+		if !cfg.StartTLS {
+			t := tls.Client(conn, tc)
+			if err := t.HandshakeContext(ctx); err != nil {
+				return fail(err)
+			}
+			conn = t
 		}
-		conn = t
 	}
 	m := models[cfg.Model]
 	s := &Session{
@@ -125,6 +175,22 @@ func Dial(ctx context.Context, cfg Config) (*Session, error) {
 		terminalType: m.terminalType,
 		device:       strings.ToUpper(cfg.DeviceName),
 		term:         terminal{screen: newScreen(cfg.CodePage), device: m.device},
+		startTLS:     cfg.StartTLS,
+		tlsConfig:    tc,
+		tlsContext:   ctx,
+	}
+	s.term.enhanced = cfg.Enhanced
+	if mixedCode != nil {
+		s.dbcs, s.term.page = mixedCode, mixedCode.page()
+		s.terminalType, s.term.device = "IBM-5555-C01", "5555C01"
+	}
+	if cfg.Printer != nil {
+		s.printer = newPrinter(*cfg.Printer, cfg.CodePage)
+		s.terminalType = "IBM-3812-1"
+		if mixedCode != nil {
+			s.printer.page, s.printer.igc = s.term.page, mixedCode.printer
+			s.terminalType = "IBM-5553-B01"
+		}
 	}
 	if cfg.TerminalType != "" {
 		s.terminalType = cfg.TerminalType
@@ -143,9 +209,16 @@ func Dial(ctx context.Context, cfg Config) (*Session, error) {
 
 func (s *Session) run() {
 	err := s.read()
+	var printErr error
+	if s.printer != nil {
+		printErr = s.printer.closePartial()
+	}
 	s.mu.Lock()
 	if s.closed {
 		err = ErrClosed
+	}
+	if printErr != nil {
+		err = errors.Join(err, printErr)
 	}
 	s.closed, s.err = true, err
 	s.mu.Unlock()
@@ -177,13 +250,13 @@ func (s *Session) Err() error {
 // Close disconnects.
 func (s *Session) Close() error {
 	s.mu.Lock()
-	closed := s.closed
+	closed, conn := s.closed, s.conn
 	s.closed = true
 	s.mu.Unlock()
 	if closed {
 		return nil
 	}
-	return s.conn.Close()
+	return conn.Close()
 }
 
 // Snapshot returns a copy of the screen.
@@ -199,6 +272,10 @@ func (s *Session) do(f func(*screen) error) error {
 	if s.closed {
 		s.mu.Unlock()
 		return ErrClosed
+	}
+	if s.printer != nil {
+		s.mu.Unlock()
+		return ErrLocked
 	}
 	err := f(s.term.screen)
 	s.mu.Unlock()
@@ -226,7 +303,7 @@ func (s *Session) Type(text string) error {
 		return err
 	})
 	if autoEnter {
-		return s.Enter()
+		return s.attention(aidEnter, true)
 	}
 	return err
 }
@@ -234,8 +311,20 @@ func (s *Session) Type(text string) error {
 // Backspace removes the character before the cursor within the field.
 func (s *Session) Backspace() error { return s.do((*screen).backspace) }
 
-// Delete removes the character under the cursor, shifting the field left.
-func (s *Session) Delete() error { return s.do((*screen).delete) }
+// Delete removes the character under the cursor, shifting the field left. On a
+// selection field choice it deselects the choice.
+func (s *Session) Delete() error {
+	autoEnter := false
+	err := s.do(func(sc *screen) error {
+		err := sc.delete()
+		autoEnter = err == nil && sc.autoEnter
+		return err
+	})
+	if autoEnter {
+		return s.attention(aidEnter, true)
+	}
+	return err
+}
 
 // EraseEOF erases from the cursor to the end of the field.
 func (s *Session) EraseEOF() error { return s.do((*screen).eraseEOF) }
@@ -268,17 +357,27 @@ func (s *Session) Home() error { return s.unlocked((*screen).home) }
 // Newline moves to the first input position of a following line.
 func (s *Session) Newline() error { return s.unlocked((*screen).newline) }
 
-// Up moves the cursor up, wrapping.
-func (s *Session) Up() error { return s.unlocked(func(sc *screen) { sc.move(-sc.cols) }) }
+// Up moves the cursor up, wrapping. In a selection field the arrows move
+// between choices, and may send a scroll key the host asked for.
+func (s *Session) Up() error { return s.arrow(dirUp) }
 
 // Down moves the cursor down, wrapping.
-func (s *Session) Down() error { return s.unlocked(func(sc *screen) { sc.move(sc.cols) }) }
+func (s *Session) Down() error { return s.arrow(dirDown) }
 
 // Left moves the cursor left, wrapping.
-func (s *Session) Left() error { return s.unlocked(func(sc *screen) { sc.move(-1) }) }
+func (s *Session) Left() error { return s.arrow(dirLeft) }
 
 // Right moves the cursor right, wrapping.
-func (s *Session) Right() error { return s.unlocked(func(sc *screen) { sc.move(1) }) }
+func (s *Session) Right() error { return s.arrow(dirRight) }
+
+func (s *Session) arrow(d direction) error {
+	var aid byte
+	err := s.unlocked(func(sc *screen) { aid = sc.arrow(d) })
+	if err == nil && aid != 0 {
+		return s.attention(aid, true)
+	}
+	return err
+}
 
 // SetCursor moves to a zero-based row and column.
 func (s *Session) SetCursor(row, col int) error {
@@ -301,7 +400,7 @@ func (s *Session) attention(aid byte, check bool) error {
 		return ErrClosed
 	}
 	sc := s.term.screen
-	if sc.lock != Unlocked {
+	if s.printer != nil || sc.lock != Unlocked {
 		s.mu.Unlock()
 		return ErrLocked
 	}
@@ -320,8 +419,17 @@ func (s *Session) attention(aid byte, check bool) error {
 	return s.send(0, opPutGet, data)
 }
 
-// Enter sends the Enter key.
-func (s *Session) Enter() error { return s.attention(aidEnter, true) }
+// Enter sends the Enter key. On a choice of an auto-select selection field it
+// selects the choice first.
+func (s *Session) Enter() error {
+	aid := byte(aidEnter)
+	s.mu.Lock()
+	if !s.closed && s.printer == nil && s.term.lock == Unlocked {
+		aid = s.term.autoSelect()
+	}
+	s.mu.Unlock()
+	return s.attention(aid, true)
+}
 
 // Clear sends the Clear key.
 func (s *Session) Clear() error { return s.attention(aidClear, false) }
@@ -355,7 +463,14 @@ func (s *Session) PA(n int) error {
 }
 
 // Attn sends the attention signal. It works while the keyboard is locked.
-func (s *Session) Attn() error { return s.send(flagAttention, opNone, nil) }
+func (s *Session) Attn() error { return s.signal(flagAttention) }
 
 // SysReq sends the system request signal. It works while the keyboard is locked.
-func (s *Session) SysReq() error { return s.send(flagSystemRequest, opNone, nil) }
+func (s *Session) SysReq() error { return s.signal(flagSystemRequest) }
+
+func (s *Session) signal(flag uint16) error {
+	if s.printer != nil {
+		return ErrLocked
+	}
+	return s.send(flag, opNone, nil)
+}

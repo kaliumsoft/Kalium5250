@@ -3,6 +3,8 @@ package kalium5250
 import (
 	"slices"
 	"strings"
+
+	"github.com/kaliumsoft/Kalium5250/internal/codepage"
 )
 
 // Color is a 5250 display color.
@@ -145,7 +147,7 @@ func (f *field) needsExit() bool {
 }
 
 type screen struct {
-	cp         codePage
+	cp         codepage.Page
 	rows, cols int
 	buf        []byte // EBCDIC; 0x20-0x3f are display attributes
 	fields     []field
@@ -161,15 +163,15 @@ type screen struct {
 	savedLine []byte  // line replaced by a host error message
 	errorAt   int
 
-	page       *mixedPage // nil for a single-byte session
-	ext        []byte     // extended ideographic attributes, nil until used
+	page       *codepage.MixedPage // nil for a single-byte session
+	ext        []byte              // extended ideographic attributes, nil until used
 	enhanced   bool
 	windows    []window
 	selections []selection
 	bars       []scrollBar
 }
 
-func newScreen(cp codePage) *screen {
+func newScreen(cp codepage.Page) *screen {
 	s := &screen{cp: cp, lock: LockSystem}
 	s.resize(24, 80)
 	return s
@@ -298,7 +300,7 @@ func (s *screen) decode(b byte) rune {
 	}
 	var r rune
 	if s.page != nil {
-		r = s.page.decode(uint16(b))
+		r = s.page.Decode(uint16(b))
 	} else {
 		r = s.cp.DecodeByte(b)
 	}
@@ -340,7 +342,7 @@ func (s *screen) snapshot() Screen {
 			if code := uint16(b)<<8 | uint16(s.buf[i+1]); code == 0x1c1c {
 				c.Rune = '*'
 			} else if !c.Hidden {
-				c.Rune = s.page.decode(code)
+				c.Rune = s.page.Decode(code)
 			}
 		case DBCSTrail:
 			c.Rune = ' '

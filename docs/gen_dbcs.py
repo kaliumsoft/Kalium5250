@@ -17,9 +17,9 @@ sources = {
     "ibm-1388_P103-2001": "05ea74684255e5c9d5c31868398e0be829e630f8fd8ff16564820aad21bce271",
     "ibm-1399_P110-2003": "9d5ed2fddea2b9f491743b0b419f5b87ada1f444fac69c25153ea100905875e4",
 }
-with open("dbcs_tables.go", "w") as out:
+with open("internal/codepage/dbcs_tables.go", "w") as out:
     print("// Code generated from Unicode ICU mappings by docs/gen_dbcs.py. DO NOT EDIT.", file=out)
-    print("// See docs/UNICODE-LICENSE.txt.\n\npackage kalium5250\n", file=out)
+    print("// See docs/UNICODE-LICENSE.txt.\n\npackage codepage\n", file=out)
     for name, digest in sources.items():
         if len(sys.argv) > 1:
             data = pathlib.Path(sys.argv[1], name + ".ucm").read_bytes()

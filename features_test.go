@@ -11,8 +11,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"golang.org/x/text/encoding/charmap"
 )
 
 func unhex(s string) []byte {
@@ -92,33 +90,6 @@ func TestRollKeys(t *testing.T) {
 		got, err := io.ReadAll(host)
 		if err != nil || len(got) < 13 || got[12] != c.aid {
 			t.Errorf("sent %x, want AID %x (%v)", got, c.aid, err)
-		}
-	}
-}
-
-func TestSingleBytePages(t *testing.T) {
-	for ccsid, page := range singleBytePages {
-		cp := page()
-		if _, ok := announced(cp); !ok {
-			t.Errorf("%d: not announced", ccsid)
-		}
-		// Invariant characters, which the Query reply and sign-on rely on.
-		for _, r := range "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .,-+" {
-			b, ok := cp.EncodeRune(r)
-			if want, _ := charmap.CodePage037.EncodeRune(r); !ok || b != want || cp.DecodeByte(b) != r {
-				t.Errorf("%d: %q is %#x", ccsid, r, b)
-			}
-		}
-	}
-	for _, c := range []struct {
-		ccsid int
-		b     byte
-		r     rune
-	}{{273, 0xb5, '@'}, {285, 0x5b, '£'}, {424, 0x41, 'א'}, {870, 0xb1, 'Ą'}, {875, 0x41, 'Α'},
-		{1025, 0xb9, 'А'}, {1141, 0x9f, '€'}, {1148, 0x9f, '€'}, {500, 0x4a, '['}} {
-		p := singleBytePages[c.ccsid]()
-		if b, ok := p.EncodeRune(c.r); p.DecodeByte(c.b) != c.r || !ok || b != c.b {
-			t.Errorf("%d: %#x is %q, %q encodes as %#x", c.ccsid, c.b, p.DecodeByte(c.b), c.r, b)
 		}
 	}
 }

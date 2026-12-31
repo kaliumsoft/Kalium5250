@@ -32,9 +32,9 @@ sources = {
     "ibm-1148_P100-1997": "5c08f8f6d5c9b3a1822258aecc657def49fcfa12fa0f6454333dae81a32a07fb",
     "ibm-1149_P100-1997": "aedcb85719c66f8050713e0da96a8290b45de1068bb7e44e082fcf28a1c2bb88",
 }
-with open("sbcs_tables.go", "w") as out:
+with open("internal/codepage/sbcs_tables.go", "w") as out:
     print("// Code generated from Unicode ICU mappings by docs/gen_sbcs.py. DO NOT EDIT.", file=out)
-    print("// See docs/UNICODE-LICENSE.txt.\n\npackage kalium5250\n", file=out)
+    print("// See docs/UNICODE-LICENSE.txt.\n\npackage codepage\n", file=out)
     for name, digest in sources.items():
         if len(sys.argv) > 1:
             data = pathlib.Path(sys.argv[1], name + ".ucm").read_bytes()

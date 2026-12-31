@@ -88,7 +88,7 @@ func (s *screen) typeRune(r rune) error {
 		r = unicode.ToUpper(r)
 	}
 	if s.page != nil {
-		code, ok := s.page.encode[r]
+		code, ok := s.page.EncodeRune(r)
 		if !ok || code < 0x40 {
 			return ErrUnmappable
 		}

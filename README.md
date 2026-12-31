@@ -4,7 +4,8 @@ A TN5250 client library in Go (RFC 1205, RFC 4777), for 5250 midrange sessions (
 
 **Status: early.** Tested against PUB400.COM (IBM i 7.5): sign-on (with and without TLS),
 menus, command prompting and WRKACTJOB. 27x132 screens, the 5250 Query reply, printer
-sessions, STARTTLS, the enhanced (GUI) interface and DBCS are untested on a real host.
+sessions, STARTTLS, the enhanced (GUI) interface, DBCS, the generated code pages, auto
+sign-on, keep-alive and Roll Left/Right are untested on a real host.
 File transfer is not implemented.
 
 ## Library
@@ -34,6 +35,51 @@ for range s.Updates() { // coalesced change notifications
 ```
 
 `ctx` bounds only `Dial`. `Session` is safe for concurrent use.
+
+## Keyboard
+
+Every key is a `Session` method, among them `RollLeft`, `RollRight`, `NextWord` and
+`PrevWord`. `Type` sends Enter when it fills an auto-enter field; use `Paste` for pasted
+text. `Paste` never sends Enter, flows into the following input fields and returns how
+many characters were accepted, with `ErrProtected` when text is left over after the last
+field.
+
+## Code pages
+
+`Config.CCSID` selects the host code page: 37 (the default), 273, 277, 278, 280, 284,
+285, 297, 424, 500, 870, 871, 875, 1025, 1026, 1047, 1112 and 1140 to 1149.
+`Config.CodePage` takes a `charmap.Charmap` instead. Hebrew (424) text is kept in the
+order the host sends it. The generated tables come from Unicode ICU
+([license](docs/UNICODE-LICENSE.txt)).
+
+## Keep-alive
+
+```go
+cfg := kalium5250.Config{Address: "host.example.com:23", KeepAlive: time.Minute}
+```
+
+`KeepAlive` sends a Telnet NOP at that interval. A failed write ends the session.
+
+## Auto sign-on
+
+```go
+cfg := kalium5250.Config{
+	Address: "host.example.com:992",
+	TLS:     &tls.Config{},
+	SignOn:  &kalium5250.SignOnConfig{User: "MYUSER", Password: password, Menu: "MAIN"},
+}
+```
+
+This bypasses the sign-on display (RFC 4777 section 5) when the host allows it (system
+value `QRMTSIGN`). A refusal fails `Dial` with a `*StartupError`, such as code `0004`
+for a wrong password. A host that asks for no credentials gets none and shows its
+sign-on display.
+
+Over TLS the password is sent as it is, inside TLS. Without TLS only an encrypted
+substitute is sent, never the password; `Dial` fails if the host gave no seed for it.
+Set `PasswordLevel` to the host's `QPWDLVL` system value (0, the default, to 3): the
+host does not announce it, and a wrong value counts as a failed sign-on, which can
+disable the user. The substitute is weak by today's standards, so prefer TLS.
 
 ## STARTTLS
 
@@ -68,7 +114,7 @@ window can keep the cursor inside it.
 cfg := kalium5250.Config{Address: "host.example.com:23", CCSID: 939}
 ```
 
-`CCSID` selects a mixed code page: 930/5026, 939/5035 and 1399 (Japanese), 933 and
+`CCSID` also selects a mixed code page: 930/5026, 939/5035 and 1399 (Japanese), 933 and
 1364 (Korean), 935 and 1388 (Simplified Chinese), 937 (Traditional Chinese). Leave
 `CodePage` unset. The display is a 24x80 IBM-5555-C01.
 

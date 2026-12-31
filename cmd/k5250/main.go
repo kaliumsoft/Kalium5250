@@ -248,7 +248,7 @@ func draw(out io.Writer, sc kalium5250.Screen, rows, cols int) {
 func run() error {
 	model := flag.Int("model", 0, "0 (24x80) or 1 (27x132)")
 	device := flag.String("device", "", "virtual device name")
-	ccsid := flag.Int("ccsid", 0, "DBCS code page, such as 939 or 935")
+	ccsid := flag.Int("ccsid", 0, "host code page, such as 273, 1141 or 939")
 	enhanced := flag.Bool("enhanced", false, "use the enhanced (GUI) interface")
 	useTLS := flag.Bool("tls", false, "connect with TLS (certificates are verified)")
 	debug := flag.Bool("debug", false, "log negotiation and host records to stderr; redirect it to a file")

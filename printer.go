@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"sync/atomic"
 
@@ -49,7 +50,7 @@ func (s *Session) PrinterStatus() PrinterStatus {
 	return PrinterStatus{Jobs: s.printer.jobs.Load(), Bytes: s.printer.bytes.Load()}
 }
 
-// StartupError is a host's refusal to start a printer session.
+// StartupError is a host's refusal to start a session or to sign on.
 type StartupError struct {
 	Code   string // startup response code, such as "8902"
 	System string // host system name
@@ -92,6 +93,15 @@ var startupCodes = map[string]string{
 	"8937": "automatic sign-on rejected",
 	"8940": "automatic configuration failed or not allowed",
 	"I904": "source system at incompatible release",
+	"I906": "automatic sign-on requested but not allowed",
+	// Automatic sign-on.
+	"0001": "system error",
+	"0002": "user unknown",
+	"0003": "user disabled",
+	"0004": "invalid password",
+	"0005": "password expired",
+	"0006": "pre-V2R2 password",
+	"0008": "next invalid password will disable the user",
 }
 
 // Print record header values (RFC 4777 section 11).
@@ -116,7 +126,7 @@ var (
 // printerState is owned by the reader goroutine, except for the counters.
 type printerState struct {
 	cfg   PrinterConfig
-	cp    *charmap.Charmap
+	cp    codePage
 	jobs  atomic.Uint64
 	bytes atomic.Int64
 
@@ -130,7 +140,7 @@ type printerState struct {
 	scsState
 }
 
-func newPrinter(cfg PrinterConfig, cp *charmap.Charmap) *printerState {
+func newPrinter(cfg PrinterConfig, cp codePage) *printerState {
 	p := &printerState{cfg: cfg, cp: cp}
 	p.scsReset()
 	return p
@@ -208,9 +218,17 @@ func (s *Session) printRecord(rec []byte) error {
 	return nil
 }
 
-// startup reads the response code, system name and device name, which follow
-// five fixed bytes (RFC 4777 section 10).
+// startup handles the printer's startup response.
 func (p *printerState) startup(data []byte) error {
+	err := startupResponse(data, "I901", "I902", "I906")
+	p.started = err == nil
+	return err
+}
+
+// startupResponse reads the response code, system name and device name, which
+// follow five fixed bytes (RFC 4777 section 10). A code not in ok is returned
+// as a *StartupError.
+func startupResponse(data []byte, ok ...string) error {
 	if len(data) < 9 {
 		return fmt.Errorf("%w: short startup response", errData)
 	}
@@ -223,13 +241,11 @@ func (p *printerState) startup(data []byte) error {
 		}
 		return string(b)
 	}
-	switch code := text(5, 9); code {
-	case "I901", "I902", "I906":
-		p.started = true
+	code := text(5, 9)
+	if slices.Contains(ok, code) {
 		return nil
-	default:
-		return &StartupError{Code: code, System: text(9, 17), Device: text(17, 27)}
 	}
+	return &StartupError{Code: code, System: text(9, 17), Device: text(17, 27)}
 }
 
 func (p *printerState) print(data []byte) error {

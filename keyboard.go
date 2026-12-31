@@ -14,8 +14,8 @@ const (
 	aidPageDown = 0xf5
 	aidPrint    = 0xf6
 	aidClear    = 0xbd
-	aidLeft     = 0xd9
-	aidRight    = 0xda
+	aidLeft     = 0xd9 // Roll Left; confirmed against tn5250j
+	aidRight    = 0xda // Roll Right
 )
 
 var pfAIDs = [24]byte{0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c,
@@ -64,31 +64,7 @@ func (s *screen) enterText(text string) error {
 			}
 			continue
 		}
-		f, err := s.editable()
-		if err != nil {
-			return err
-		}
-		if !allowed(f.ffw, r) {
-			s.lock = LockNumeric
-			return ErrNumeric
-		}
-		if f.ffw&ffwMonocase != 0 {
-			r = unicode.ToUpper(r)
-		}
-		if s.page != nil {
-			code, ok := s.page.encode[r]
-			if !ok || code < 0x40 {
-				return ErrUnmappable
-			}
-			err = s.putCode(f, code)
-		} else {
-			b, ok := s.cp.EncodeRune(r)
-			if !ok || b < 0x40 {
-				return ErrUnmappable
-			}
-			err = s.put(f, b)
-		}
-		if err != nil {
+		if err := s.typeRune(r); err != nil {
 			return err
 		}
 		if s.autoEnter {
@@ -96,6 +72,59 @@ func (s *screen) enterText(text string) error {
 		}
 	}
 	return nil
+}
+
+// typeRune enters one character into the field under the cursor.
+func (s *screen) typeRune(r rune) error {
+	f, err := s.editable()
+	if err != nil {
+		return err
+	}
+	if !allowed(f.ffw, r) {
+		s.lock = LockNumeric
+		return ErrNumeric
+	}
+	if f.ffw&ffwMonocase != 0 {
+		r = unicode.ToUpper(r)
+	}
+	if s.page != nil {
+		code, ok := s.page.encode[r]
+		if !ok || code < 0x40 {
+			return ErrUnmappable
+		}
+		err = s.putCode(f, code)
+	} else {
+		b, ok := s.cp.EncodeRune(r)
+		if !ok || b < 0x40 {
+			return ErrUnmappable
+		}
+		err = s.put(f, b)
+	}
+	return err
+}
+
+// paste is enterText without Enter; see Session.Paste.
+func (s *screen) paste(text string) (n int, err error) {
+	s.autoEnter = false
+	filled := map[int]bool{} // starts of the fields this paste has left
+	done := false
+	for _, r := range text {
+		if done {
+			return n, ErrProtected
+		}
+		f, from := s.fieldAt(s.cursor), s.cursor
+		if err := s.typeRune(r); err != nil {
+			return n, err
+		}
+		n++
+		if g := s.fieldAt(s.cursor); g != f || s.cursor <= from {
+			filled[f.start] = true
+			// Going backwards is a wrap, unless cursor progression asked.
+			done = g == nil || filled[g.start] || f.next == 0 && s.cursor <= from
+		}
+	}
+	s.autoEnter = false
+	return n, nil
 }
 
 // put stores one byte at the cursor and advances.
@@ -402,6 +431,23 @@ func (s *screen) setCursor(row, col int) error {
 		s.cursor = f.choices[i].at
 	}
 	return nil
+}
+
+// word moves to the next (step 1) or previous (step -1) start of a word.
+func (s *screen) word(step int) {
+	cells := s.snapshot().Cells
+	blank := func(i int) bool { return cells[i].Rune == ' ' && cells[i].DBCS != DBCSTrail }
+	w, from, n := s.restriction(), s.cursor, len(cells)
+	for i := 1; i < n; i++ {
+		p := ((from+step*i)%n + n) % n
+		if blank(p) || p%s.cols != 0 && !blank(p-1) {
+			continue
+		}
+		if s.cursor = p; w == nil || s.restriction() == w {
+			return
+		}
+	}
+	s.cursor = from
 }
 
 func (s *screen) reset() {

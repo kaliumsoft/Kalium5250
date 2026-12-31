@@ -16,14 +16,15 @@ import (
 
 // Telnet commands and options.
 const (
-	tnEOR, tnSE, tnSB                   = 239, 240, 250
+	tnEOR, tnSE, tnNOP, tnSB            = 239, 240, 241, 250
 	tnWILL, tnWONT, tnDO, tnDONT, tnIAC = 251, 252, 253, 254, 255
 	optBinary, optSGA, optTType, optEOR = 0, 3, 24, 25
 	optNewEnviron, optStartTLS          = 39, 46
 	tlsFOLLOWS                          = 1
 	ttypeIS, ttypeSEND                  = 0, 1
 	envIS, envSEND                      = 0, 1
-	envVALUE, envUSERVAR                = 1, 3
+	envVAR, envVALUE                    = 0, 1
+	envESC, envUSERVAR                  = 2, 3
 )
 
 // Record header flags.
@@ -40,11 +41,12 @@ const (
 
 const writeTimeout = 30 * time.Second
 
-// codePages is the CODEPAGE and CHARSET announced for each code page.
-var codePages = map[*charmap.Charmap][2]string{
-	charmap.CodePage037:  {"37", "697"},
-	charmap.CodePage1047: {"1047", "697"},
-	charmap.CodePage1140: {"1140", "695"},
+// codePages is the KBDTYPE, CODEPAGE and CHARSET announced for the x/text code
+// pages. Generated tables carry their own.
+var codePages = map[codePage]announcement{
+	charmap.CodePage037:  {"USB", "37", "697"},
+	charmap.CodePage1047: {"USB", "1047", "697"},
+	charmap.CodePage1140: {"USB", "1140", "695"},
 }
 
 var (
@@ -242,13 +244,17 @@ func (s *Session) sub(b []byte) error {
 			for _, v := range [][2]string{{"KBDTYPE", d.keyboard}, {"CODEPAGE", d.codePage}, {"CHARSET", d.charSet}} {
 				out = appendUserVar(out, v[0], v[1])
 			}
-		} else if id, ok := codePages[s.term.cp]; ok {
+		} else if id, ok := announced(s.term.cp); ok {
 			// Without these the host assumes its own code page, and
 			// characters such as ! and @ in passwords arrive changed.
 			// RFC 4777 ties CODEPAGE and CHARSET to a KBDTYPE.
-			for _, v := range [][2]string{{"KBDTYPE", "USB"}, {"CODEPAGE", id[0]}, {"CHARSET", id[1]}} {
+			for _, v := range [][2]string{{"KBDTYPE", id[0]}, {"CODEPAGE", id[1]}, {"CHARSET", id[2]}} {
 				out = appendUserVar(out, v[0], v[1])
 			}
+		}
+		out, err := s.signOnVars(out, b[2:])
+		if err != nil {
+			return err
 		}
 		return s.sendSub(out)
 	}
@@ -273,6 +279,12 @@ func (s *Session) record(rec []byte) error {
 	}
 	if len(rec) < 10 || binary.BigEndian.Uint16(rec[2:]) != 0x12a0 || rec[6] < 4 || 6+int(rec[6]) > len(rec) {
 		return fmt.Errorf("%w: bad record header", errData)
+	}
+	// The display's startup response, sent because of IBMSENDCONFREC.
+	if s.awaitSignOn && rec[4]&flowStartup != 0 {
+		s.awaitSignOn = false
+		// I906, sign-on not allowed, is a refusal here.
+		return startupResponse(rec[6+int(rec[6]):], "I901", "I902")
 	}
 	s.mu.Lock()
 	replies, err := s.term.apply(rec[9], rec[6+int(rec[6]):])

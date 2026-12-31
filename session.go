@@ -10,6 +10,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/text/encoding/charmap"
 )
@@ -37,11 +38,18 @@ type Config struct {
 	TerminalType string
 	// CodePage is the host EBCDIC code page. The default is charmap.CodePage037.
 	CodePage *charmap.Charmap
-	// CCSID selects a mixed (DBCS) code page instead of CodePage: 930 or 5026,
-	// 939 or 5035, 1399 (Japanese), 933 or 1364 (Korean), 935 or 1388
-	// (Simplified Chinese), or 937 (Traditional Chinese). A display is then a
-	// 24x80 IBM-5555-C01 unless TerminalType says otherwise.
+	// CCSID selects the host code page by number instead of CodePage.
+	// Single-byte: 37, 273, 277, 278, 280, 284, 285, 297, 424, 500, 870, 871,
+	// 875, 1025, 1026, 1047, 1112, 1140 to 1149.
+	// Mixed (DBCS): 930 or 5026, 939 or 5035, 1399 (Japanese), 933 or 1364
+	// (Korean), 935 or 1388 (Simplified Chinese), 937 (Traditional Chinese).
+	// A DBCS display is a 24x80 IBM-5555-C01 unless TerminalType says otherwise.
 	CCSID int
+	// KeepAlive, when positive, sends a Telnet NOP at this interval so that an
+	// idle connection is not dropped. A failed write ends the session.
+	KeepAlive time.Duration
+	// SignOn asks the host to bypass the sign-on display. Displays only.
+	SignOn *SignOnConfig
 	// Enhanced advertises the enhanced (GUI) 5250 interface: the host may then
 	// send windows, selection fields and scroll bars, reported in Screen.
 	Enhanced bool
@@ -75,12 +83,17 @@ type Session struct {
 	tlsConfig        *tls.Config
 	tlsContext       context.Context
 
+	// Auto sign-on, owned by the reader goroutine.
+	signOn      *SignOnConfig // nil once sent, or if not asked for
+	awaitSignOn bool          // credentials sent, response due
+
 	wmu sync.Mutex // serializes writes to conn
 
 	mu     sync.Mutex // guards the following
 	term   terminal
 	closed bool
 	err    error
+	keep   error // keep-alive write failure
 
 	us, them [256]bool // Telnet options, owned by the reader goroutine
 }
@@ -105,20 +118,38 @@ func Dial(ctx context.Context, cfg Config) (*Session, error) {
 		return nil, err
 	}
 	var mixedCode *ccsid
-	if cfg.CCSID != 0 {
-		c, ok := ccsids[cfg.CCSID]
-		switch {
-		case !ok:
-			return fail(fmt.Errorf("kalium5250: unsupported CCSID %d", cfg.CCSID))
-		case cfg.CodePage != nil:
-			return fail(errors.New("kalium5250: set CCSID or CodePage, not both"))
-		case cfg.Model != 0 && cfg.TerminalType == "" && cfg.Printer == nil:
-			return fail(errors.New("kalium5250: a DBCS display is model 0"))
-		}
-		mixedCode = &c
+	var cp codePage = charmap.CodePage037
+	if cfg.CodePage != nil {
+		cp = cfg.CodePage
 	}
-	if cfg.CodePage == nil {
-		cfg.CodePage = charmap.CodePage037
+	if cfg.CCSID != 0 {
+		if cfg.CodePage != nil {
+			return fail(errors.New("kalium5250: set CCSID or CodePage, not both"))
+		}
+		if c, ok := ccsids[cfg.CCSID]; ok {
+			if cfg.Model != 0 && cfg.TerminalType == "" && cfg.Printer == nil {
+				return fail(errors.New("kalium5250: a DBCS display is model 0"))
+			}
+			mixedCode = &c
+		} else if page, ok := singleBytePages[cfg.CCSID]; ok {
+			cp = page()
+		} else {
+			return fail(fmt.Errorf("kalium5250: unsupported CCSID %d", cfg.CCSID))
+		}
+	}
+	if cfg.KeepAlive < 0 {
+		return fail(errors.New("kalium5250: negative keep-alive interval"))
+	}
+	var signOn *SignOnConfig
+	if cfg.SignOn != nil {
+		if cfg.Printer != nil {
+			return fail(errors.New("kalium5250: a printer session cannot sign on"))
+		}
+		v, err := cfg.SignOn.normalize()
+		if err != nil {
+			return fail(err)
+		}
+		signOn = &v
 	}
 	if cfg.Model < 0 || cfg.Model >= len(models) {
 		return fail(fmt.Errorf("kalium5250: unsupported model %d", cfg.Model))
@@ -174,10 +205,11 @@ func Dial(ctx context.Context, cfg Config) (*Session, error) {
 		debug:        cfg.Debug,
 		terminalType: m.terminalType,
 		device:       strings.ToUpper(cfg.DeviceName),
-		term:         terminal{screen: newScreen(cfg.CodePage), device: m.device},
+		term:         terminal{screen: newScreen(cp), device: m.device},
 		startTLS:     cfg.StartTLS,
 		tlsConfig:    tc,
 		tlsContext:   ctx,
+		signOn:       signOn,
 	}
 	s.term.enhanced = cfg.Enhanced
 	if mixedCode != nil {
@@ -185,7 +217,7 @@ func Dial(ctx context.Context, cfg Config) (*Session, error) {
 		s.terminalType, s.term.device = "IBM-5555-C01", "5555C01"
 	}
 	if cfg.Printer != nil {
-		s.printer = newPrinter(*cfg.Printer, cfg.CodePage)
+		s.printer = newPrinter(*cfg.Printer, cp)
 		s.terminalType = "IBM-3812-1"
 		if mixedCode != nil {
 			s.printer.page, s.printer.igc = s.term.page, mixedCode.printer
@@ -198,6 +230,10 @@ func Dial(ctx context.Context, cfg Config) (*Session, error) {
 	go s.run()
 	select {
 	case <-s.ready:
+		// Not before the session is up: a STARTTLS upgrade may still be due.
+		if cfg.KeepAlive > 0 {
+			go s.keepAlive(cfg.KeepAlive)
+		}
 		return s, nil
 	case <-s.done:
 		return fail(fmt.Errorf("kalium5250: negotiation failed: %w", s.Err()))
@@ -214,6 +250,9 @@ func (s *Session) run() {
 		printErr = s.printer.closePartial()
 	}
 	s.mu.Lock()
+	if s.keep != nil {
+		err = fmt.Errorf("kalium5250: keep-alive: %w", s.keep)
+	}
 	if s.closed {
 		err = ErrClosed
 	}
@@ -225,6 +264,26 @@ func (s *Session) run() {
 	s.conn.Close()
 	close(s.done)
 	s.changed()
+}
+
+func (s *Session) keepAlive(every time.Duration) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-s.done:
+			return
+		case <-t.C:
+		}
+		if err := s.raw(tnIAC, tnNOP); err != nil {
+			s.mu.Lock()
+			s.keep = err
+			conn := s.conn
+			s.mu.Unlock()
+			conn.Close() // The reader then ends the session.
+			return
+		}
+	}
 }
 
 func (s *Session) changed() {
@@ -306,6 +365,20 @@ func (s *Session) Type(text string) error {
 		return s.attention(aidEnter, true)
 	}
 	return err
+}
+
+// Paste enters text at the cursor like Type, but never sends Enter: filling an
+// auto-enter field moves on to the next field like any other. It returns how
+// many characters (runes) were accepted. It stops with ErrProtected when text is
+// left over after the last input field, rather than wrap to an earlier one, and
+// at a selection field. Control characters such as tabs and newlines are not
+// accepted.
+func (s *Session) Paste(text string) (n int, err error) {
+	err = s.do(func(sc *screen) error {
+		n, err = sc.paste(text)
+		return err
+	})
+	return n, err
 }
 
 // Backspace removes the character before the cursor within the field.
@@ -445,6 +518,19 @@ func (s *Session) PageUp() error { return s.attention(aidPageUp, true) }
 
 // PageDown sends the Roll Up key.
 func (s *Session) PageDown() error { return s.attention(aidPageDown, true) }
+
+// RollLeft sends the Roll Left key.
+func (s *Session) RollLeft() error { return s.attention(aidLeft, true) }
+
+// RollRight sends the Roll Right key.
+func (s *Session) RollRight() error { return s.attention(aidRight, true) }
+
+// NextWord moves the cursor to the start of the next word on the screen,
+// wrapping. A word is a run of non-blank characters, in a field or not.
+func (s *Session) NextWord() error { return s.unlocked(func(sc *screen) { sc.word(1) }) }
+
+// PrevWord moves the cursor to the start of this or the previous word.
+func (s *Session) PrevWord() error { return s.unlocked(func(sc *screen) { sc.word(-1) }) }
 
 // PF sends command function key 1 to 24.
 func (s *Session) PF(n int) error {

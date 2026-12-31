@@ -3,8 +3,6 @@ package kalium5250
 import (
 	"slices"
 	"strings"
-
-	"golang.org/x/text/encoding/charmap"
 )
 
 // Color is a 5250 display color.
@@ -147,7 +145,7 @@ func (f *field) needsExit() bool {
 }
 
 type screen struct {
-	cp         *charmap.Charmap
+	cp         codePage
 	rows, cols int
 	buf        []byte // EBCDIC; 0x20-0x3f are display attributes
 	fields     []field
@@ -171,7 +169,7 @@ type screen struct {
 	bars       []scrollBar
 }
 
-func newScreen(cp *charmap.Charmap) *screen {
+func newScreen(cp codePage) *screen {
 	s := &screen{cp: cp, lock: LockSystem}
 	s.resize(24, 80)
 	return s

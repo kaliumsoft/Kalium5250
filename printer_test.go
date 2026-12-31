@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kaliumsoft/Kalium5250/internal/codepage"
 	"golang.org/x/text/encoding/charmap"
 )
 
@@ -197,7 +198,7 @@ func FuzzPrintRecord(f *testing.F) {
 		s := &Session{conn: discardConn{}, ready: make(chan struct{}), updates: make(chan struct{}, 1),
 			printer: newPrinter(PrinterConfig{Output: io.Discard}, charmap.CodePage037)}
 		if len(a)%2 == 0 {
-			s.printer.page = page935()
+			s.printer.page = codepage.Mixed[935].Page()
 		}
 		if s.printRecord(a) != nil {
 			s.printer.started = true

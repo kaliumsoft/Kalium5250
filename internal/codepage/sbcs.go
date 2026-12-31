@@ -1,7 +1,7 @@
 // Single-byte host code pages. x/text has 37, 1047 and 1140; the others are
 // generated from Unicode ICU mappings by docs/gen_sbcs.py.
 
-package kalium5250
+package codepage
 
 import (
 	"sync"
@@ -10,8 +10,16 @@ import (
 	"golang.org/x/text/encoding/charmap"
 )
 
-// codePage converts single-byte host text; *charmap.Charmap is one.
-type codePage interface {
+// codePages is the KBDTYPE, CODEPAGE and CHARSET announced for the x/text code
+// pages. Generated tables carry their own.
+var codePages = map[Page]announcement{
+	charmap.CodePage037:  {"USB", "37", "697"},
+	charmap.CodePage1047: {"USB", "1047", "697"},
+	charmap.CodePage1140: {"USB", "1140", "695"},
+}
+
+// Page converts single-byte host text; *charmap.Charmap is one.
+type Page interface {
 	DecodeByte(byte) rune
 	EncodeRune(rune) (byte, bool)
 }
@@ -32,7 +40,7 @@ func (p *tablePage) EncodeRune(r rune) (byte, bool) {
 	return b, ok
 }
 
-func announced(cp codePage) (announcement, bool) {
+func Announced(cp Page) (announcement, bool) {
 	if p, ok := cp.(*tablePage); ok {
 		return p.names, true
 	}
@@ -40,8 +48,8 @@ func announced(cp codePage) (announcement, bool) {
 	return a, ok
 }
 
-func table(chars, keyboard, number, charSet string) func() codePage {
-	return sync.OnceValue(func() codePage {
+func table(chars, keyboard, number, charSet string) func() Page {
+	return sync.OnceValue(func() Page {
 		p := &tablePage{announcement{keyboard, number, charSet}, []rune(chars), make(map[rune]byte, 256)}
 		for b, r := range p.chars {
 			if r != utf8.RuneError {
@@ -52,12 +60,12 @@ func table(chars, keyboard, number, charSet string) func() codePage {
 	})
 }
 
-func builtin(c *charmap.Charmap) func() codePage { return func() codePage { return c } }
+func builtin(c *charmap.Charmap) func() Page { return func() Page { return c } }
 
 // The keyboard types are one of those the host lists for each code page.
 // Confirmed against tn5250j: the values of 37, 273 to 297, 424, 500, 870 to 875,
 // 1025, 1026 and 1141. Those of 1112 and 1142 to 1149 are from memory.
-var singleBytePages = map[int]func() codePage{
+var SingleByte = map[int]func() Page{
 	37:   builtin(charmap.CodePage037),
 	273:  table(table273, "AGB", "273", "697"),
 	277:  table(table277, "DMB", "277", "697"),

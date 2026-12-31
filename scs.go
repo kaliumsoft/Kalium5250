@@ -86,7 +86,7 @@ func (p *printerState) control(d []byte) error {
 				return err
 			}
 		}
-		if err := p.put(p.page.decode(uint16(d[0])<<8 | uint16(d[1]))); err != nil {
+		if err := p.put(p.page.Decode(uint16(d[0])<<8 | uint16(d[1]))); err != nil {
 			return err
 		}
 		return p.put(trail)
@@ -167,7 +167,7 @@ func (p *printerState) control(d []byte) error {
 		if b >= 0x40 {
 			r := p.cp.DecodeByte(b)
 			if p.page != nil {
-				r = p.page.decode(uint16(b))
+				r = p.page.Decode(uint16(b))
 			}
 			if unicode.IsControl(r) {
 				r = ' '

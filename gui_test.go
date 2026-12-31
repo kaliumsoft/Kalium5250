@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kaliumsoft/Kalium5250/internal/codepage"
 	"golang.org/x/text/encoding/charmap"
 )
 
@@ -323,7 +324,7 @@ func FuzzStructuredField(f *testing.F) {
 		f.Add(seed[3:], uint16(165))
 	}
 	f.Fuzz(func(t *testing.T, sf []byte, addr uint16) {
-		for _, page := range []*mixedPage{nil, page935()} {
+		for _, page := range []*codepage.MixedPage{nil, codepage.Mixed[935].Page()} {
 			term := &terminal{screen: newScreen(charmap.CodePage037)}
 			term.enhanced, term.page = true, page
 			term.lock = Unlocked
@@ -342,7 +343,7 @@ func FuzzEnhanced(f *testing.F) {
 		orderSBA, 12, 5, wdsf(sfScrollBar, 0x81, 0, 0, 0, 0, 100, 0, 0, 0, 50, 20),
 		orderSBA, 14, 5, orderSF, 0x40, 0, 0x82, 0x80, 0x86, 1, 0x20, 0, 9))
 	f.Fuzz(func(t *testing.T, data []byte) {
-		for _, page := range []*mixedPage{nil, page935()} {
+		for _, page := range []*codepage.MixedPage{nil, codepage.Mixed[935].Page()} {
 			term := &terminal{screen: newScreen(charmap.CodePage037), device: "3179002"}
 			term.enhanced, term.page = true, page
 			term.apply(opPutGet, data)

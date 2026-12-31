@@ -1083,7 +1083,7 @@ func (s *screen) text(b []byte) string {
 		case s.page != nil && b[i] == shiftIn:
 			wide = false
 		case wide && i+1 < len(b):
-			out = utf8.AppendRune(out, s.page.decode(uint16(b[i])<<8|uint16(b[i+1])))
+			out = utf8.AppendRune(out, s.page.Decode(uint16(b[i])<<8|uint16(b[i+1])))
 			i++
 		default:
 			out = utf8.AppendRune(out, s.decode(b[i]))

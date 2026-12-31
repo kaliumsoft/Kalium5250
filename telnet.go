@@ -11,7 +11,7 @@ import (
 	"log"
 	"time"
 
-	"golang.org/x/text/encoding/charmap"
+	"github.com/kaliumsoft/Kalium5250/internal/codepage"
 )
 
 // Telnet commands and options.
@@ -40,14 +40,6 @@ const (
 )
 
 const writeTimeout = 30 * time.Second
-
-// codePages is the KBDTYPE, CODEPAGE and CHARSET announced for the x/text code
-// pages. Generated tables carry their own.
-var codePages = map[codePage]announcement{
-	charmap.CodePage037:  {"USB", "37", "697"},
-	charmap.CodePage1047: {"USB", "1047", "697"},
-	charmap.CodePage1140: {"USB", "1140", "695"},
-}
 
 var (
 	errTooLong    = errors.New("kalium5250: host data exceeds size limit")
@@ -241,10 +233,10 @@ func (s *Session) sub(b []byte) error {
 		if p := s.printer; p != nil {
 			out = p.environment(out)
 		} else if d := s.dbcs; d != nil {
-			for _, v := range [][2]string{{"KBDTYPE", d.keyboard}, {"CODEPAGE", d.codePage}, {"CHARSET", d.charSet}} {
+			for _, v := range [][2]string{{"KBDTYPE", d.Keyboard}, {"CODEPAGE", d.CodePage}, {"CHARSET", d.CharSet}} {
 				out = appendUserVar(out, v[0], v[1])
 			}
-		} else if id, ok := announced(s.term.cp); ok {
+		} else if id, ok := codepage.Announced(s.term.cp); ok {
 			// Without these the host assumes its own code page, and
 			// characters such as ! and @ in passwords arrive changed.
 			// RFC 4777 ties CODEPAGE and CHARSET to a KBDTYPE.

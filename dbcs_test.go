@@ -9,13 +9,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kaliumsoft/Kalium5250/internal/codepage"
 	"golang.org/x/text/encoding/charmap"
 )
 
 func newDBCS(t testing.TB, data []byte) *terminal {
 	t.Helper()
 	term := &terminal{screen: newScreen(charmap.CodePage037), device: "5555C01"}
-	term.page = page939()
+	term.page = codepage.Mixed[939].Page()
 	if _, err := term.apply(opPutGet, data); err != nil {
 		t.Fatal(err)
 	}
@@ -24,7 +25,7 @@ func newDBCS(t testing.TB, data []byte) *terminal {
 
 // code returns the host bytes of r in CCSID 939.
 func code(r rune) []byte {
-	c, ok := page939().encode[r]
+	c, ok := codepage.Mixed[939].Page().EncodeRune(r)
 	if !ok {
 		panic(string(r))
 	}
@@ -145,18 +146,6 @@ func TestDBCSEditing(t *testing.T) {
 	}
 }
 
-func TestDBCSTables(t *testing.T) {
-	for id, c := range ccsids {
-		p := c.page()
-		if code := p.encode['A']; p.decode(code) != 'A' || code > 0xff {
-			t.Error(id, "A")
-		}
-		if code := p.encode['　']; code != 0x4040 && code <= 0xff {
-			t.Error(id, "no double-byte space")
-		}
-	}
-}
-
 func TestDBCSSession(t *testing.T) {
 	client, host := net.Pipe()
 	got := make(chan []byte, 2)
@@ -194,7 +183,7 @@ func TestDBCSSession(t *testing.T) {
 func TestDBCSPrinting(t *testing.T) {
 	var out bytes.Buffer
 	p := newPrinter(PrinterConfig{Output: &out}, charmap.CodePage037)
-	p.page = page939()
+	p.page = codepage.Mixed[939].Page()
 	data := cat("A", shiftOut, code('日'), code('本'), shiftIn, "B", 0x15)
 	// Split inside a double-byte character.
 	if err := p.scs(data[:3]); err != nil {

@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kaliumsoft/Kalium5250/internal/codepage"
 	"golang.org/x/text/encoding/charmap"
 )
 
@@ -75,8 +76,8 @@ type Session struct {
 	debug     bool
 
 	terminalType, device string
-	printer              *printerState // nil for a display
-	dbcs                 *ccsid        // nil for a single-byte session
+	printer              *printerState   // nil for a display
+	dbcs                 *codepage.CCSID // nil for a single-byte session
 
 	// STARTTLS state, set by Dial and then owned by the reader goroutine.
 	startTLS, secure bool
@@ -117,8 +118,8 @@ func Dial(ctx context.Context, cfg Config) (*Session, error) {
 		}
 		return nil, err
 	}
-	var mixedCode *ccsid
-	var cp codePage = charmap.CodePage037
+	var mixedCode *codepage.CCSID
+	var cp codepage.Page = charmap.CodePage037
 	if cfg.CodePage != nil {
 		cp = cfg.CodePage
 	}
@@ -126,12 +127,12 @@ func Dial(ctx context.Context, cfg Config) (*Session, error) {
 		if cfg.CodePage != nil {
 			return fail(errors.New("kalium5250: set CCSID or CodePage, not both"))
 		}
-		if c, ok := ccsids[cfg.CCSID]; ok {
+		if c, ok := codepage.Mixed[cfg.CCSID]; ok {
 			if cfg.Model != 0 && cfg.TerminalType == "" && cfg.Printer == nil {
 				return fail(errors.New("kalium5250: a DBCS display is model 0"))
 			}
 			mixedCode = &c
-		} else if page, ok := singleBytePages[cfg.CCSID]; ok {
+		} else if page, ok := codepage.SingleByte[cfg.CCSID]; ok {
 			cp = page()
 		} else {
 			return fail(fmt.Errorf("kalium5250: unsupported CCSID %d", cfg.CCSID))
@@ -213,14 +214,14 @@ func Dial(ctx context.Context, cfg Config) (*Session, error) {
 	}
 	s.term.enhanced = cfg.Enhanced
 	if mixedCode != nil {
-		s.dbcs, s.term.page = mixedCode, mixedCode.page()
+		s.dbcs, s.term.page = mixedCode, mixedCode.Page()
 		s.terminalType, s.term.device = "IBM-5555-C01", "5555C01"
 	}
 	if cfg.Printer != nil {
 		s.printer = newPrinter(*cfg.Printer, cp)
 		s.terminalType = "IBM-3812-1"
 		if mixedCode != nil {
-			s.printer.page, s.printer.igc = s.term.page, mixedCode.printer
+			s.printer.page, s.printer.igc = s.term.page, mixedCode.Printer
 			s.terminalType = "IBM-5553-B01"
 		}
 	}

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/kaliumsoft/Kalium5250/internal/codepage"
 	"golang.org/x/text/encoding/charmap"
 )
 
@@ -126,7 +127,7 @@ var (
 // printerState is owned by the reader goroutine, except for the counters.
 type printerState struct {
 	cfg   PrinterConfig
-	cp    codePage
+	cp    codepage.Page
 	jobs  atomic.Uint64
 	bytes atomic.Int64
 
@@ -134,13 +135,13 @@ type printerState struct {
 	active  bool  // a job has data and has not ended
 	failure error // the job failed; its partial output is not flushed
 
-	page *mixedPage // nil for a single-byte printer
-	igc  byte       // IBMIGCFEAT language
+	page *codepage.MixedPage // nil for a single-byte printer
+	igc  byte                // IBMIGCFEAT language
 
 	scsState
 }
 
-func newPrinter(cfg PrinterConfig, cp codePage) *printerState {
+func newPrinter(cfg PrinterConfig, cp codepage.Page) *printerState {
 	p := &printerState{cfg: cfg, cp: cp}
 	p.scsReset()
 	return p
